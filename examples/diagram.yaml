@@ -1,0 +1,35 @@
+diagram:
+  fill: "white"
+  rows: 4
+  columns: 6
+  gridLines: false
+
+title:
+  text: "Two sites"
+  subText: "An example for netdraw.py"
+  type: "bar"
+  color: "black"
+  fill: "white"
+  stroke: "black"
+
+box: &box
+  color: "black"
+  fill: "white"
+  stroke: "#334155"
+
+icons:
+  edge1: {<<: *box, x: 0, y: 2, text: "edge1"}
+  core1: {<<: *box, x: 2, y: 2, text: "core1"}
+  core2: {<<: *box, x: 3, y: 2, text: "core2"}
+  edge2: {<<: *box, x: 5, y: 2, text: "edge2"}
+  dns:   {<<: *box, x: 2, y: 0, text: "dns"}
+
+connections:
+  - { endpoints: ["edge1:eth1", "core1:eth1"], stroke: "#334155", color: "#334155" }
+  - { endpoints: ["core1:eth2", "core2:eth2"], stroke: "#334155", color: "#334155", label: "10G" }
+  - { endpoints: ["core2:eth1", "edge2:eth1"], stroke: "#334155", color: "#334155" }
+  - { endpoints: [dns, core1], stroke: "#334155", color: "#334155", strokeDashArray: "6,4" }
+
+groups:
+  - { name: "site A", members: [edge1, core1, dns], stroke: "black", fill: "none", color: "black" }
+  - { name: "site B", members: [core2, edge2], stroke: "black", fill: "none", color: "black" }

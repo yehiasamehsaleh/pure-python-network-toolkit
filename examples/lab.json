@@ -1,0 +1,7 @@
+{"name": "demo",
+ "pools": {"loopback": "10.0.0.0/24", "p2p": "10.1.0.0/24", "lan": "10.2.0.0/16"},
+ "igp": "ospf", "bgp": "ibgp", "as": 65000,
+ "nodes": ["pe1", "core1", "core2", "core3", "core4", "pe2", "edge9"],
+ "links": [["pe1", "core1"], ["pe1", "core2"], ["core1", "core3"], ["core2", "core4"],
+           {"nodes": ["core1", "core2"], "cost": 5}, {"nodes": ["core3", "core4"], "cost": 5},
+           ["core3", "pe2"], ["core4", "pe2"], ["pe2", "edge9"]]}

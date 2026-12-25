@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pcap
+*.pcapng
+out/
+*.svg
+*.html
+!examples/**
+.vscode/
+.idea/

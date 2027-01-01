@@ -31,7 +31,11 @@ const fs = require('fs');
 
 const hexToBuf = (h) => Buffer.from(String(h).replace(/0x/gi, '').replace(/[^0-9a-fA-F]/g, ''), 'hex');
 const ip4 = (b, o) => `${b[o]}.${b[o + 1]}.${b[o + 2]}.${b[o + 3]}`;
-const printable = (b) => b.toString('utf8').replace(/[^\x20-\x7e]+/g, ' ').trim();
+// LLDP text is UTF-8: only control characters are replaced
+const printable = (b) => b.toString('utf8').replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+const ip6 = (b) => new URL('http://[' + b.toString('hex').match(/.{4}/g).join(':') + ']').hostname.slice(1, -1);
+// An address by its IANA family number (1 = IPv4, 2 = IPv6)
+const addr = (family, b) => (family === 1 && b.length === 4 ? ip4(b, 0) : family === 2 && b.length === 16 ? ip6(b) : b.toString('hex'));
 
 // ---------------------------------------------------------------------------
 // CDP (Cisco Discovery Protocol)
@@ -56,6 +60,7 @@ function decodeCdpAddresses(v) {
     if (off + alen > v.length) break;
     // protocol 0xcc (plen 1) = IPv4
     if (plen === 1 && alen === 4) addrs.push(ip4(v, off));
+    else if (plen === 8 && alen === 16) addrs.push(ip6(v.slice(off, off + 16))); // SNAP 0x86dd = IPv6
     off += alen;
   }
   return addrs;
@@ -68,7 +73,7 @@ function decodeCdp(buf) {
   while (off + 4 <= buf.length) {
     const type = buf.readUInt16BE(off);
     const len = buf.readUInt16BE(off + 2);
-    if (len < 4 || off + len > buf.length) break;
+    if (len < 4 || off + len > buf.length) { out.warnings = [`TLV type 0x${type.toString(16)} at offset ${off} is truncated or has a wrong length: the rest was not read`]; break; }
     const v = buf.slice(off + 4, off + len);
     const name = CDP_TYPES[type] || `type0x${type.toString(16)}`;
     let val;
@@ -97,8 +102,10 @@ const LLDP_TYPES = {
   0: 'end', 1: 'chassisId', 2: 'portId', 3: 'ttl', 4: 'portDescription',
   5: 'systemName', 6: 'systemDescription', 7: 'capabilities', 8: 'mgmtAddress', 127: 'orgSpecific',
 };
+// Chassis and port id: subtype(1) + id. Chassis 5 and port 4 hold an address family(1) + address.
+const idText = (v, kind) => (kind === 'mac' && v.length === 7 ? macStr(v.slice(1)) : kind === 'networkAddress' && v.length > 2 ? addr(v[1], v.slice(2)) : printable(v.slice(1)));
 const CHASSIS_SUBTYPE = { 4: 'mac', 5: 'networkAddress', 7: 'local' };
-const PORT_SUBTYPE = { 3: 'mac', 5: 'interfaceName', 7: 'local' };
+const PORT_SUBTYPE = { 3: 'mac', 4: 'networkAddress', 5: 'interfaceName', 7: 'local' };
 
 function macStr(b) { return [...b].map((x) => x.toString(16).padStart(2, '0')).join(':'); }
 
@@ -110,7 +117,7 @@ function decodeLldp(buf) {
     const type = h >> 9;
     const len = h & 0x1ff;
     off += 2;
-    if (off + len > buf.length) break;
+    if (off + len > buf.length) { out.warnings = [`TLV type ${type} is truncated: ${len} bytes announced, ${buf.length - off} there`]; break; }
     const v = buf.slice(off, off + len);
     off += len;
     const name = LLDP_TYPES[type] || `type${type}`;
@@ -118,36 +125,41 @@ function decodeLldp(buf) {
     let val;
     switch (type) {
       case 1: { // chassis ID: subtype(1) + id
-        const sub = v[0];
-        val = (CHASSIS_SUBTYPE[sub] === 'mac' && v.length === 7) ? macStr(v.slice(1)) : printable(v.slice(1));
+        val = idText(v, CHASSIS_SUBTYPE[v[0]]);
         break;
       }
       case 2: { // port ID: subtype(1) + id
-        const sub = v[0];
-        val = (PORT_SUBTYPE[sub] === 'mac' && v.length === 7) ? macStr(v.slice(1)) : printable(v.slice(1));
+        val = idText(v, PORT_SUBTYPE[v[0]]);
         break;
       }
       case 3: val = v.length >= 2 ? v.readUInt16BE(0) : null; break; // TTL seconds
       case 4: case 5: case 6: val = printable(v); break;
-      case 7: val = v.length >= 2 ? '0x' + v.slice(0, 2).toString('hex') : null; break;
+      case 7: // what the device can do, then what is switched on
+        val = v.length >= 2 ? '0x' + v.slice(0, 2).toString('hex') : null;
+        if (v.length >= 4) out.fields.capabilitiesEnabled = '0x' + v.slice(2, 4).toString('hex');
+        break;
       case 8: { // mgmt address: addrStrLen(1) + addrSubtype(1) + addr
         const alen = v[0];
-        if (v[1] === 1 && alen === 5) val = ip4(v, 2); // subtype 1 = IPv4 (len includes subtype byte)
-        else val = v.slice(2, 1 + alen).toString('hex');
+        val = addr(v[1], v.slice(2, 1 + alen)); // the length includes the subtype byte
         break;
       }
       case 127: { // org-specific: OUI(3) + subtype(1) + info
         const oui = v.slice(0, 3).toString('hex');
         const sub = v[3];
         if (oui === '0080c2' && sub === 1 && v.length >= 6) { out.fields.portVlan = v.readUInt16BE(4); val = `portVlanId=${out.fields.portVlan}`; }
-        else if (oui === '0080c2' && sub === 3) { val = `vlanName=${printable(v.slice(7))}`; }
+        else if (oui === '0080c2' && sub === 3) {
+          val = `vlanName=${printable(v.slice(7))}`;
+          (out.fields.vlanNames = out.fields.vlanNames || []).push(`${v.readUInt16BE(4)}=${printable(v.slice(7))}`);
+        }
         else val = `oui=${oui} subtype=${sub} ${v.slice(4).toString('hex')}`;
         break;
       }
       default: val = v.toString('hex');
     }
     // keep the first occurrence under its clean name; org-specific already set portVlan
-    if (type !== 127) out.fields[name] = val;
+    // a device can send several management addresses
+    if (type === 8 && out.fields[name] !== undefined) out.fields[name] = [].concat(out.fields[name], val);
+    else if (type !== 127 && !(name in out.fields)) out.fields[name] = val;
     out.tlvs.push({ type, name, len, value: val });
   }
   return out;
@@ -158,6 +170,8 @@ function decodeLldp(buf) {
 // ---------------------------------------------------------------------------
 
 function decodeAuto(buf) {
+  // VLAN tags sit between the addresses and the type
+  while (buf.length >= 18 && [0x8100, 0x88a8, 0x9100].includes(buf.readUInt16BE(12))) buf = Buffer.concat([buf.slice(0, 12), buf.slice(16)]);
   // Full Ethernet II frame with LLDP ethertype 0x88cc at offset 12?
   if (buf.length >= 14 && buf.readUInt16BE(12) === 0x88cc) return decodeLldp(buf.slice(14));
   // 802.3 + LLC(AA AA 03) + SNAP(00 00 0c 20 00) = CDP at offset 22?
@@ -168,8 +182,10 @@ function decodeAuto(buf) {
   // Bare payload: LLDP stream starts with a Chassis ID TLV (type 1); CDP starts with version 1/2.
   if (buf.length >= 2) {
     const firstType = buf.readUInt16BE(0) >> 9;
-    if (firstType === 1) { try { return decodeLldp(buf); } catch { /* fall through */ } }
-    if (buf[0] === 0x01 || buf[0] === 0x02) { try { return decodeCdp(buf); } catch { /* fall through */ } }
+    if (firstType === 1) { try { return decodeLldp(buf); } catch { /* silent-ok: not this format, the next one is tried */ } }
+    if (buf[0] === 0x01 || buf[0] === 0x02) {
+      try { const d = decodeCdp(buf); if (d.tlvs.length && CDP_TYPES[d.tlvs[0].type]) return d; } catch { /* silent-ok: not this format, the next one is tried */ }
+    }
   }
   throw new Error('could not identify CDP or LLDP (pass --cdp or --lldp with the protocol payload)');
 }
@@ -198,6 +214,7 @@ function render(d) {
   for (const [k, v] of Object.entries(d.fields)) {
     lines.push(`  ${k}: ${Array.isArray(v) ? v.join(', ') : v}`);
   }
+  for (const w of d.warnings || []) lines.push(`  WARNING: ${w}`);
   return lines.join('\n');
 }
 
@@ -306,6 +323,17 @@ function selftest() {
     Buffer.from([0x88, 0xcc]), lldp,
   ]);
   ok(decodeAuto(ethLldp).fields.systemName === 'Switch2', 'LLDP auto-detected from 0x88cc frame');
+
+  // addresses in every place they can be, a VLAN tag, UTF-8, a cut-off TLV
+  const six = Buffer.from('20010db8000000000000000000000001', 'hex');
+  const more = Buffer.concat([lldpTlv(1, Buffer.from([5, 1, 10, 1, 2, 3])), lldpTlv(2, portId), lldpTlv(3, ttl), lldpTlv(5, Buffer.from('Z\u00fcrich')), lldpTlv(7, Buffer.from([0, 0x14, 0, 4])),
+    lldpTlv(8, Buffer.from([5, 1, 10, 0, 0, 5, 2, 0, 0, 0, 1, 0])), lldpTlv(8, Buffer.concat([Buffer.from([17, 2]), six, Buffer.from([2, 0, 0, 0, 1, 0])])), lldpTlv(0, Buffer.alloc(0))]);
+  const tagged = decodeAuto(Buffer.concat([Buffer.from('0180c200000e0011223344558100000588cc', 'hex'), more])).fields;
+  ok(tagged.chassisId === '10.1.2.3' && tagged.systemName === 'Z\u00fcrich' && tagged.capabilitiesEnabled === '0x0004', 'LLDP in a VLAN tag: network address, UTF-8 name, enabled capabilities');
+  ok(JSON.stringify(tagged.mgmtAddress) === '["10.0.0.5","2001:db8::1"]', 'LLDP: all management addresses');
+  ok(decodeLldp(more.slice(0, 24)).warnings.length === 1 && !decodeLldp(more).warnings, 'LLDP: a cut-off TLV is reported');
+  const a6 = Buffer.concat([Buffer.from('00000001' + '0208aaaa0300000086dd' + '0010', 'hex'), six]);
+  ok(decodeCdp(Buffer.concat([Buffer.from([2, 180, 0, 0]), cdpTlv(2, a6)])).fields.addresses[0] === '2001:db8::1', 'CDP IPv6 address');
 
   // both-class negatives
   let threw = false; try { decodeAuto(hexToBuf('deadbeef')); } catch { threw = true; }

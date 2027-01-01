@@ -192,7 +192,13 @@ WHITELIST_SUFFIXES = [
 def _is_whitelisted(fqdn):
     low = fqdn.lower().rstrip(".")
     for suffix in WHITELIST_SUFFIXES:
-        if low.endswith(suffix) or suffix in low:
+        if suffix.startswith("._"):  # a mail record label anywhere in the name
+            if suffix in "." + low + ".":
+                return True
+            continue
+        suffix = suffix.lower().strip(".")
+        # the domain itself or a name below it; google.com.evil.example only contains the text
+        if low == suffix or low.endswith("." + suffix):
             return True
     return False
 
@@ -200,6 +206,9 @@ def _is_whitelisted(fqdn):
 # ---------------------------------------------------------------------------
 # Domain decomposition (stdlib, no tldextract)
 # ---------------------------------------------------------------------------
+
+_SECOND_LEVEL = {"co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "gob", "mil"}
+
 
 def _extract_parts(fqdn):
     """Return (longest_subdomain_label, subdomain_flat, base_domain).
@@ -210,10 +219,13 @@ def _extract_parts(fqdn):
     """
     fqdn = fqdn.lower().rstrip(".")
     parts = fqdn.split(".")
-    if len(parts) <= 2:
+    keep = 2
+    if len(parts) > 2 and len(parts[-1]) == 2 and parts[-2] in _SECOND_LEVEL:
+        keep = 3  # example.co.uk
+    if len(parts) <= keep:
         return "", "", fqdn
-    sub_labels = parts[:-2]
-    base = ".".join(parts[-2:])
+    sub_labels = parts[:-keep]
+    base = ".".join(parts[-keep:])
     flat = "".join(sub_labels)
     longest = max(sub_labels, key=len) if sub_labels else ""
     return longest, flat, base
@@ -332,8 +344,13 @@ def parse_suricata(filepath):
             if obj.get("event_type") != "dns":
                 continue
             dns = obj.get("dns", {})
+            if dns.get("type") in ("answer", "response"):
+                continue  # the question has its own event; counting both hides a regular interval
             q = dns.get("rrname", dns.get("query", ""))
-            if q:
+            if not q and isinstance(dns.get("queries"), list) and dns["queries"]:  # newer EVE layout
+                dns = dns["queries"][0]
+                q = dns.get("rrname", "")
+            if isinstance(q, str) and q:
                 records.append({
                     "ts": obj.get("timestamp", ""),
                     "query": q,
@@ -1051,6 +1068,9 @@ def selftest():
     total = passed + failed
     print(f"\nSelf-test: {passed}/{total} assertions passed, {failed} failed.")
     if failed == 0:
+        assert _is_whitelisted("www.google.com") and _is_whitelisted("s1._domainkey.example.com")
+        assert not _is_whitelisted("www.google.com.evil.example") and not _is_whitelisted("notgoogle.com")
+        assert _extract_parts("a.one.co.uk")[2] == "one.co.uk"
         print("SELFTEST OK")
         return 0
     else:

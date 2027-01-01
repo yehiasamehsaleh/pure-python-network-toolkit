@@ -65,12 +65,20 @@ function parseClientHello(buf) {
 
   let hs;
   if (buf[0] === 0x16) {
-    // TLS record: content_type(1)=0x16, version(2), length(2), then handshake
+    // TLS record: content_type(1)=0x16, version(2, ignored for JA3), length(2), then handshake bytes.
+    // One handshake message may be spread over several records.
     const r = new Reader(buf);
-    r.u8();            // content type 0x16
-    r.u16();           // record version (ignored for JA3)
-    const recLen = r.u16();
-    hs = new Reader(r.bytes(Math.min(recLen, r.remaining)));
+    const parts = [];
+    let have = 0, want = 4;
+    while (have < want && r.remaining >= 5 && buf[r.pos] === 0x16) {
+      r.bytes(3);
+      const recLen = r.u16();
+      parts.push(r.bytes(Math.min(recLen, r.remaining)));
+      have += parts[parts.length - 1].length;
+      const h = Buffer.concat(parts);
+      if (have >= 4) want = 4 + h.readUIntBE(1, 3);
+    }
+    hs = new Reader(Buffer.concat(parts));
   } else if (buf[0] === 0x01) {
     // bare handshake message
     hs = new Reader(buf);
@@ -81,7 +89,7 @@ function parseClientHello(buf) {
   const msgType = hs.u8();
   if (msgType !== 0x01) throw new ParseError(`handshake type ${msgType} is not ClientHello (1)`);
   const bodyLen = hs.u24();
-  const body = new Reader(hs.bytes(Math.min(bodyLen, hs.remaining)));
+  const body = new Reader(hs.bytes(bodyLen)); // a cut-off message has no JA3: the hash would be a wrong one
 
   const clientVersion = body.u16();          // JA3 SSLVersion
   body.bytes(32);                            // random
@@ -106,23 +114,29 @@ function parseClientHello(buf) {
     extensions: [],
     supported_groups: [],
     ec_point_formats: [],
+    malformed_extensions: [],   // could not be read to the end: SNI, ALPN or JA3 may lack values
   };
 
   // Extensions block is optional (absent in very old ClientHellos).
   if (body.remaining >= 2) {
     const extTotal = body.u16();
-    const ext = new Reader(body.bytes(Math.min(extTotal, body.remaining)));
+    const ext = new Reader(body.bytes(extTotal));
     while (ext.remaining >= 4) {
       const extType = ext.u16();
       const extLen = ext.u16();
       const extData = new Reader(ext.bytes(extLen));
       result.extensions.push(extType);
+      // The bytes of a list; one that is shorter than it says is read as far as it goes, and reported
+      const listBytes = (len) => {
+        if (len > extData.remaining) result.malformed_extensions.push(extType);
+        return extData.bytes(Math.min(len, extData.remaining));
+      };
 
       if (extType === 0x0000) {
         // server_name
         try {
           const listLen = extData.u16();
-          const list = new Reader(extData.bytes(Math.min(listLen, extData.remaining)));
+          const list = new Reader(listBytes(listLen));
           while (list.remaining >= 3) {
             const nameType = list.u8();
             const nameLen = list.u16();
@@ -131,31 +145,31 @@ function parseClientHello(buf) {
               result.sni = nameBytes.toString('utf8');
             }
           }
-        } catch (_e) { /* tolerate a malformed SNI extension; leave sni null */ }
+        } catch (_e) { result.malformed_extensions.push(extType); }
       } else if (extType === 0x0010) {
         // ALPN
         try {
           const listLen = extData.u16();
-          const list = new Reader(extData.bytes(Math.min(listLen, extData.remaining)));
+          const list = new Reader(listBytes(listLen));
           while (list.remaining >= 1) {
             const pLen = list.u8();
             result.alpn.push(list.bytes(pLen).toString('utf8'));
           }
-        } catch (_e) { /* tolerate */ }
+        } catch (_e) { result.malformed_extensions.push(extType); }
       } else if (extType === 0x000a) {
         // supported_groups (elliptic curves)
         try {
           const listLen = extData.u16();
-          const list = new Reader(extData.bytes(Math.min(listLen, extData.remaining)));
+          const list = new Reader(listBytes(listLen));
           while (list.remaining >= 2) result.supported_groups.push(list.u16());
-        } catch (_e) { /* tolerate */ }
+        } catch (_e) { result.malformed_extensions.push(extType); }
       } else if (extType === 0x000b) {
         // ec_point_formats
         try {
           const n = extData.u8();
-          const list = new Reader(extData.bytes(Math.min(n, extData.remaining)));
+          const list = new Reader(listBytes(n));
           while (list.remaining >= 1) result.ec_point_formats.push(list.u8());
-        } catch (_e) { /* tolerate */ }
+        } catch (_e) { result.malformed_extensions.push(extType); }
       }
     }
   }
@@ -194,7 +208,7 @@ function hexToBuf(hex) {
 }
 
 function readStdin() {
-  try { return fs.readFileSync(0, 'utf8'); } catch (_e) { return ''; }
+  try { return fs.readFileSync(0, 'utf8'); } catch (_e) { return ''; /* silent-ok: empty input is refused as "empty hex" */ }
 }
 
 /* ------------------------------------------------------------------ */
@@ -233,6 +247,7 @@ function printHuman(r) {
   console.log('EC pt formats : ' + (r.ec_point_formats.length ? r.ec_point_formats.join(' ') : '(none)'));
   console.log('JA3           : ' + r.ja3);
   console.log('JA3 MD5       : ' + r.ja3_md5);
+  if (r.malformed_extensions.length) console.log('WARNING       : malformed extension(s) ' + r.malformed_extensions.join(', ') + ', values may be missing above');
 }
 
 function main(argv) {
@@ -330,6 +345,23 @@ function selftest() {
     } catch (e) { threw = e instanceof ParseError; }
     if (!threw) fail('malformed input "' + b.name + '" did NOT raise a parse error');
   }
+
+  // One handshake message spread over two records gives the same result; a message cut off anywhere is an error.
+  const whole = hexToBuf(fixtureHex), msg = whole.subarray(5);
+  const rec = (b) => Buffer.concat([Buffer.from([0x16, 3, 1, b.length >> 8, b.length & 255]), b]);
+  eq(parseClientHello(Buffer.concat([rec(msg.subarray(0, 40)), rec(msg.subarray(40))])).ja3, '771,47-53,0-16,,', 'hello in two records');
+  for (let n = 1; n < whole.length; n++) {
+    let threw = false;
+    try { parseClientHello(whole.subarray(0, n)); } catch (e) { threw = e instanceof ParseError; }
+    if (!threw) fail('hello cut off after ' + n + ' bytes was accepted');
+  }
+
+  // A curve list that ends in the middle is reported, a good one is not
+  const withExt = (hex) => parseClientHello(hexToBuf('01' + (43 + hex.length / 2).toString(16).padStart(6, '0') + '0303' + '00'.repeat(32) + '00' + '0002002f' + '0100' + (hex.length / 2).toString(16).padStart(4, '0') + hex));
+  deq(withExt('000a00050004001d00').malformed_extensions, [10], 'curve list shorter than it says is reported');
+  deq(withExt('000b00020100').malformed_extensions, [], 'a good point format list is not reported');
+  deq(withExt('0010000400020568').malformed_extensions, [16], 'cut-off ALPN is reported');
+  deq(r && r.malformed_extensions, [], 'good hello has no warning');
 
   // CLI contract: a malformed buffer path returns exit 1 (not a crash).
   // (verified by the parseClientHello throws above; main() maps that to exit 1)

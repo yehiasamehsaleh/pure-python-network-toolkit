@@ -94,6 +94,32 @@ function parseHCIPacket(record) {
 // ---------------------------------------------------------------------------
 // Bluetooth name and address extraction
 // ---------------------------------------------------------------------------
+const macText = (b) => Array.from(b).reverse().map(x => x.toString(16).padStart(2, '0').toUpperCase()).join(':');
+
+// Name in advertising or inquiry data: fields of length(1) type(1) text; type 9 = complete name, 8 = shortened
+function advertisedName(data) {
+  let short = null;
+  for (let at = 0; at + 1 < data.length && data[at] > 0; at += 1 + data[at]) {
+    const text = data.subarray(at + 2, at + 1 + data[at]).toString('utf8');
+    if (data[at + 1] === 0x09) return text;
+    if (data[at + 1] === 0x08) short = text;
+  }
+  return short;
+}
+
+// Bluetooth LE: the devices of an advertising report (event 0x3E, subevent 0x02, or 0x0D in the extended form)
+function leReports(p) {
+  const out = [], sub = p[2];
+  if (sub !== 0x02 && sub !== 0x0d) return out;
+  const head = sub === 0x02 ? 8 : 23, mac = sub === 0x02 ? 2 : 3; // bytes before the length byte, start of the address
+  for (let i = 0, at = 4; i < p[3] && at + head < p.length; i++) {
+    const n = p[at + head];
+    out.push({ mac: macText(p.subarray(at + mac, at + mac + 6)), name: advertisedName(p.subarray(at + head + 1, at + head + 1 + n)) });
+    at += head + 1 + n + (sub === 0x02 ? 1 : 0); // the short form ends with the signal strength
+  }
+  return out;
+}
+
 function extractDeviceInfo(records, datalink) {
   const devices = new Map(); // MAC -> { name, role, firstSeen }
   const names = [];
@@ -116,9 +142,17 @@ function extractDeviceInfo(records, datalink) {
           while (nameEnd < hci.payload.length && hci.payload[nameEnd] !== 0) nameEnd++;
           const name = hci.payload.subarray(9, nameEnd).toString('utf8');
           if (name) {
-            devices.set(mac, { name, firstSeen: rec.tsUnix });
+            devices.set(mac, { name, firstSeen: devices.has(mac) ? devices.get(mac).firstSeen : rec.tsUnix });
             names.push({ mac, name });
           }
+        }
+      }
+
+      if (eventCode === 0x3e && hci.payload.length > 4) {
+        for (const { mac, name } of leReports(hci.payload)) {
+          const known = devices.get(mac) || { firstSeen: rec.tsUnix };
+          if (name && name !== known.name) { known.name = name; names.push({ mac, name }); }
+          devices.set(mac, known);
         }
       }
 
@@ -191,7 +225,80 @@ function extractDeviceInfo(records, datalink) {
 // ---------------------------------------------------------------------------
 // OBEX extraction
 // ---------------------------------------------------------------------------
+// L2CAP packets from ACL data: a packet can go over several ACL packets (continuation flag in the handle field)
+function l2capPackets(records, datalink) {
+  const out = [], open = new Map();
+  for (const rec of records) {
+    const hci = parseHCIPacket({ ...rec, datalink });
+    if (!hci || hci.type !== 2 || hci.payload.length < 4) continue;
+    const field = hci.payload.readUInt16LE(0), n = hci.payload.readUInt16LE(2);
+    const handle = field & 0x0fff, key = `${handle}${rec.sent ? '>' : '<'}`;
+    let data = hci.payload.subarray(4, 4 + n);
+    if (((field >> 12) & 3) === 1) {
+      if (!open.has(key)) continue; // the start is not in the capture
+      data = Buffer.concat([open.get(key), data]);
+    }
+    if (data.length >= 4 && data.length >= 4 + data.readUInt16LE(0)) {
+      out.push({ handle, sent: rec.sent, cid: data.readUInt16LE(2), data: data.subarray(4, 4 + data.readUInt16LE(0)) });
+      open.delete(key);
+    } else open.set(key, data);
+  }
+  return out;
+}
+
+// Data of an RFCOMM frame: address(1) control(1: UIH) length(1-2) [credits(1)] data checksum(1); null when it is none
+function rfcommData(b) {
+  if (b.length < 4 || (b[0] & 1) === 0 || (b[1] & 0xef) !== 0xef) return null;
+  const long = (b[2] & 1) === 0, n = long ? (b[2] >> 1) | (b[3] << 7) : b[2] >> 1;
+  const start = (long ? 4 : 3) + (b[1] === 0xff ? 1 : 0); // with the poll bit set a credit byte comes first
+  return b.length === start + n + 1 ? { channel: b[0] >> 2, data: b.subarray(start, start + n) } : null;
+}
+
+// OBEX: packets of code(1) length(2) headers. A file is sent in one or more PUT packets (0x02, the last one 0x82),
+// or comes in the answers to a GET (0x90 = more follows, 0xA0 = done).
+function obexFiles(stream) {
+  const files = [];
+  let name = null, body = [];
+  for (let at = 0; at + 3 <= stream.length;) {
+    const code = stream[at], len = stream.readUInt16BE(at + 1);
+    if (len < 3 || at + len > stream.length) break;
+    const connect = code === 0x80;
+    if ([0x02, 0x82, 0x90, 0xa0].includes(code)) {
+      for (let h = at + 3; h < at + len;) {
+        const id = stream[h], kind = id >> 6; // 0 text, 1 bytes, 2 one byte, 3 four bytes
+        const n = kind === 2 ? 2 : kind === 3 ? 5 : h + 3 <= at + len ? stream.readUInt16BE(h + 1) : 0;
+        if (n < 2 || h + n > at + len) break;
+        if (id === 0x01) name = Buffer.from(stream.subarray(h + 3, h + 3 + ((n - 3) & ~1))).swap16().toString('utf16le').replace(/\0.*$/s, '');
+        if (id === 0x48 || id === 0x49) body.push(stream.subarray(h + 3, h + n));
+        h += n;
+      }
+    } else if (!connect && code !== 0x81 && code !== 0x85 && code !== 0x03 && code !== 0x83 && code !== 0xff && code < 0xa0) break; // not OBEX
+    if (code === 0x82 || code === 0xa0) {
+      const data = Buffer.concat(body);
+      if (name || data.length) files.push({ fileName: name, bodyLen: data.length, bodyHex: data.toString('hex').substring(0, 100), sha256: crypto.createHash('sha256').update(data).digest('hex') });
+      name = null; body = [];
+    }
+    at += len;
+  }
+  if (name || body.length) { const data = Buffer.concat(body); files.push({ fileName: name, bodyLen: data.length, bodyHex: data.toString('hex').substring(0, 100), incomplete: true }); }
+  return files;
+}
+
 function extractOBEX(records, datalink) {
+  // Follow the layers first; the search for OBEX bytes below is only for captures where that finds nothing
+  const streams = new Map(), segments = [];
+  for (const p of l2capPackets(records, datalink)) {
+    segments.push({ cid: p.cid, len: p.data.length, hexPreview: p.data.subarray(0, 32).toString('hex') });
+    if (p.cid < 0x40) continue;
+    const rf = rfcommData(p.data);
+    if (rf && rf.channel === 0) continue; // control channel
+    const key = `${p.handle}/${p.cid}/${rf ? rf.channel : '-'}/${p.sent}`;
+    if (!streams.has(key)) streams.set(key, []);
+    streams.get(key).push(rf ? rf.data : p.data);
+  }
+  const found = [...streams.values()].flatMap((parts) => obexFiles(Buffer.concat(parts)));
+  if (found.length) return { files: found, obexData: segments };
+
   const files = [];
   const obexData = [];
 
@@ -296,6 +403,7 @@ function extractOBEX(records, datalink) {
 function analyzeBtsnoop(filePath, opts) {
   const buf = fs.readFileSync(filePath);
   const hdr = parseBtsnoopHeader(buf);
+  if (hdr.datalink !== 1001 && hdr.datalink !== 1002) throw new Error(`datalink ${hdr.datalink} is not supported (1001 and 1002 are)`);
   const records = [...iterRecords(buf)];
 
   const result = {
@@ -376,7 +484,7 @@ function formatOutput(result, opts) {
       lines.push('No OBEX file transfers found.');
     } else {
       for (const f of result.obex.files) {
-        lines.push(`  File: ${f.fileName || '(unnamed)'}, Body: ${f.bodyLen} bytes`);
+        lines.push(`  File: ${f.fileName || '(unnamed)'}, Body: ${f.bodyLen} bytes${f.incomplete ? ' (the end is not in the capture)' : ''}`);
         if (f.bodyHex) lines.push(`    Preview: ${f.bodyHex}`);
       }
     }
@@ -494,6 +602,27 @@ function selftest() {
   // Cleanup
   try { fs.unlinkSync(tmpFile); } catch (_) {}
 
+  // A file in two PUT packets, each in one RFCOMM frame that is spread over several ACL packets
+  {
+    const be = (n) => Buffer.from([n >> 8, n & 255]), le = (n) => Buffer.from([n & 255, n >> 8]);
+    const header = (id, d) => Buffer.concat([Buffer.from([id]), be(3 + d.length), d]);
+    const obex = (code, ...h) => { const d = Buffer.concat(h); return Buffer.concat([Buffer.from([code]), be(3 + d.length), d]); };
+    const acl = (packet) => { // L2CAP packet -> records of at most 50 bytes
+      const whole = Buffer.concat([le(packet.length), le(0x41), packet]), out = [];
+      for (let i = 0; i < whole.length; i += 50) { const d = whole.subarray(i, i + 50); out.push({ isCmd: false, sent: false, tsUnix: 1, data: Buffer.concat([Buffer.from([2]), le(0x40 | ((i ? 1 : 2) << 12)), le(d.length), d]) }); }
+      return out;
+    };
+    const rfcomm = (d) => Buffer.concat([Buffer.from([0x0b, 0xef]), d.length < 128 ? Buffer.from([(d.length << 1) | 1]) : le(d.length << 1), d, Buffer.from([0])]);
+    const body = Buffer.from([...Array(300).keys()].map((x) => x & 255)), name = Buffer.from('a\u00e9.txt\0', 'utf16le').swap16();
+    const recs = [...acl(rfcomm(obex(0x02, header(0x01, name), header(0x48, body.subarray(0, 200))))), ...acl(rfcomm(obex(0x82, header(0x49, body.subarray(200)))))];
+    const { files } = extractOBEX(recs, 1002);
+    assert(files.length === 1 && files[0].fileName === 'a\u00e9.txt' && files[0].bodyLen === 300 && files[0].sha256 === crypto.createHash('sha256').update(body).digest('hex'), 'file over several packets: ' + JSON.stringify(files));
+    assert(extractOBEX(recs.slice(0, 6), 1002).files[0].incomplete === true, 'file without its end is marked');
+    const adv = Buffer.from('04' + '3e13' + '0201' + '0000' + '665544332211' + '07' + '060953656e73' + '6f' + 'c5', 'hex');
+    const le1 = extractDeviceInfo([{ isCmd: true, sent: false, tsUnix: 5, data: adv }], 1002).devices.get('11:22:33:44:55:66');
+    assert(le1 && le1.name === 'Senso' && le1.firstSeen === 5, 'Bluetooth LE name: ' + JSON.stringify(le1));
+  }
+
   console.log(`\nbtsnoop-parser.js selftest: ${pass} passed, ${fail} failed`);
   if (fail === 0) console.log('SELFTEST OK');
   process.exit(fail > 0 ? 1 : 0);
@@ -546,7 +675,8 @@ Examples:
     opts.obex = true;
   }
 
-  const result = analyzeBtsnoop(filePath, opts);
+  let result;
+  try { result = analyzeBtsnoop(filePath, opts); } catch (e) { console.error('NOT ANALYZED: ' + e.message); process.exit(2); }
   console.log(formatOutput(result, opts));
 }
 

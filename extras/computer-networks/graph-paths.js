@@ -73,17 +73,24 @@ function reconstruct(parent, dest) {
 }
 
 function dfs(g) {
+  // with a stack of its own: recursion ends with an overflow on paths of some 10,000 nodes
   const inT = new Map(); const outT = new Map(); let t = 0; let hasCycle = false; const finishOrder = [];
   const color = new Map(); // white(undef)/gray/black
-  const visit = (u) => {
-    color.set(u, 'gray'); inT.set(u, t++);
-    for (const { to } of g.adj.get(u) || []) {
-      if (!color.has(to)) visit(to);
-      else if (color.get(to) === 'gray' && g.directed) hasCycle = true;
+  for (const root of g.nodes()) {
+    if (color.has(root)) continue;
+    color.set(root, 'gray'); inT.set(root, t++);
+    const stack = [{ u: root, i: 0, parent: null, cameBack: true }];
+    while (stack.length) {
+      const f = stack[stack.length - 1], nbrs = g.adj.get(f.u) || [];
+      if (f.i < nbrs.length) {
+        const { to } = nbrs[f.i++];
+        if (!color.has(to)) { color.set(to, 'gray'); inT.set(to, t++); stack.push({ u: to, i: 0, parent: f.u, cameBack: false }); }
+        else if (g.directed) { if (color.get(to) === 'gray') hasCycle = true; }
+        else if (to === f.parent && !f.cameBack) f.cameBack = true; // the edge just used, listed at both ends; a second one is a cycle
+        else hasCycle = true;
+      } else { color.set(f.u, 'black'); outT.set(f.u, t++); finishOrder.push(f.u); stack.pop(); }
     }
-    color.set(u, 'black'); outT.set(u, t++); finishOrder.push(u);
-  };
-  for (const u of g.nodes()) if (!color.has(u)) visit(u);
+  }
   const topo = finishOrder.slice().reverse(); // valid topological order iff DAG
   return { inTime: inT, outTime: outT, hasCycle, topo };
 }
@@ -154,22 +161,30 @@ function bipartite(g) {
   return { isBipartite: true, partA: partA.sort(), partB: partB.sort() };
 }
 
-function scc(g) { // Tarjan
+function scc(g) { // Tarjan, with a stack of its own (see dfs)
   const index = new Map(); const low = new Map(); const onStack = new Set(); const stack = [];
   let idx = 0; const comps = [];
-  const strong = (u) => {
-    index.set(u, idx); low.set(u, idx); idx += 1; stack.push(u); onStack.add(u);
-    for (const { to } of g.adj.get(u)) {
-      if (!index.has(to)) { strong(to); low.set(u, Math.min(low.get(u), low.get(to))); }
-      else if (onStack.has(to)) low.set(u, Math.min(low.get(u), index.get(to)));
+  const open = (u) => { index.set(u, idx); low.set(u, idx); idx += 1; stack.push(u); onStack.add(u); return { u, i: 0 }; };
+  for (const root of g.nodes()) {
+    if (index.has(root)) continue;
+    const calls = [open(root)];
+    while (calls.length) {
+      const f = calls[calls.length - 1], u = f.u, nbrs = g.adj.get(u);
+      if (f.i < nbrs.length) {
+        const { to } = nbrs[f.i++];
+        if (!index.has(to)) calls.push(open(to));
+        else if (onStack.has(to)) low.set(u, Math.min(low.get(u), index.get(to)));
+        continue;
+      }
+      calls.pop();
+      if (calls.length) { const p = calls[calls.length - 1].u; low.set(p, Math.min(low.get(p), low.get(u))); }
+      if (low.get(u) === index.get(u)) {
+        const comp = []; let w;
+        do { w = stack.pop(); onStack.delete(w); comp.push(w); } while (w !== u);
+        comps.push(comp.sort());
+      }
     }
-    if (low.get(u) === index.get(u)) {
-      const comp = []; let w;
-      do { w = stack.pop(); onStack.delete(w); comp.push(w); } while (w !== u);
-      comps.push(comp.sort());
-    }
-  };
-  for (const u of g.nodes()) if (!index.has(u)) strong(u);
+  }
   return comps.map((c) => c).sort((a, b) => (a[0] < b[0] ? -1 : 1));
 }
 
@@ -282,6 +297,8 @@ function selftest() {
   // DFS cycle detection + topo sort on a DAG.
   const dag = Graph.fromEdges([['A', 'B'], ['A', 'C'], ['B', 'D'], ['C', 'D']], true);
   const dd = dfs(dag);
+  chk('undirected: tree without, triangle and double edge with a cycle', !dfs(Graph.fromEdges([['A', 'B'], ['B', 'C']])).hasCycle && dfs(Graph.fromEdges([['A', 'B'], ['B', 'C'], ['C', 'A']])).hasCycle && dfs(Graph.fromEdges([['A', 'B'], ['A', 'B']])).hasCycle);
+  { const g = new Graph(true); for (let i = 0; i < 30000; i++) g.addEdge(i, i + 1); chk('a long path is no problem', dfs(g).topo.length === 30001 && scc(g).length === 30001); }
   chk('DFS: DAG has no cycle', dd.hasCycle === false);
   // topo order: A before B,C before D
   const pos = {}; dd.topo.forEach((u, i) => { pos[u] = i; });
@@ -348,5 +365,15 @@ function main() {
   usage();
 }
 
+// an option this tool does not know must not be ignored: the result would look like the one asked for
+if (require.main === module) for (const a of process.argv.slice(2)) {
+  const name = (/^--([A-Za-z][\w-]*)/.exec(a) || [])[1];
+  if (!name || name === 'help' || name === 'selftest') continue;
+  const camel = name.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+  if (!new RegExp(`--${name}(?![\\w-])|['"\`]${name}['"\`]|\\.${camel}\\b`).test(require('fs').readFileSync(__filename, 'utf8'))) {
+    console.error(`unknown option --${name} (see --help)`);
+    process.exit(2);
+  }
+}
 if (require.main === module) main();
 module.exports = { Graph, bfs, dfs, dijkstra, astar, bellmanFord, floydWarshall, fwPath, bipartite, scc, reconstruct };

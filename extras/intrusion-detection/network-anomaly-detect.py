@@ -13,6 +13,7 @@ import csv
 import io
 import json
 import math
+import re
 import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
@@ -166,8 +167,9 @@ def parse_netstat_input(text):
         proto = parts[0].lower()
         if proto not in ("tcp", "tcp6", "udp", "udp6"):
             continue
-        local = parts[1] if len(parts) > 1 else ""
-        remote = parts[2] if len(parts) > 2 else ""
+        if len(parts) >= 5 and parts[1].isdigit() and parts[2].isdigit():
+            parts = parts[:1] + parts[3:]  # Linux prints Recv-Q and Send-Q first
+        local, remote = parts[1], parts[2]
         state = parts[3] if len(parts) > 3 else ""
         src_ip, src_port = _split_addr(local)
         dst_ip, dst_port = _split_addr(remote)
@@ -215,6 +217,13 @@ def _normalize_row(row):
 
 
 def _parse_ts(ts_str):
+    if re.fullmatch(r"\d{9,10}(\.\d+)?", str(ts_str)):  # seconds since 1970, as in Zeek logs
+        return datetime(1970, 1, 1) + timedelta(seconds=float(ts_str))
+    m = re.fullmatch(r"(.*\d)([+-])(\d\d):?(\d\d)", str(ts_str))
+    if m and "T" in m[1]:  # with a time zone: convert to UTC
+        base = _parse_ts(m[1])
+        shift = timedelta(hours=int(m[3]), minutes=int(m[4]))
+        return base and (base - shift if m[2] == "+" else base + shift)
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S",
                 "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S.%fZ"):
         try:
@@ -332,7 +341,7 @@ def detect_dns_tunneling(connections):
 
     # TXT record queries (often used for tunneling)
     txt_queries = [c for c in connections
-                   if c.get("dns_query") and c.get("protocol", "").lower() == "dns-txt"]
+                   if c.get("dns_query") and (c.get("protocol") or "").lower() == "dns-txt"]
     if len(txt_queries) > 10:
         findings.append(finding(
             "dns_txt_abuse",
@@ -488,7 +497,7 @@ def detect_domain_fronting(connections):
     for c in connections:
         sni = c.get("tls_sni")
         host = c.get("http_host")
-        if sni and host and sni.lower() != host.lower():
+        if sni and host and sni.lower().rstrip(".") != re.sub(r":\d+$", "", host.lower()).rstrip("."):  # Host can carry the port
             findings.append(finding(
                 "domain_fronting",
                 "critical",
@@ -1117,6 +1126,10 @@ def run_selftest():
     print("[selftest] {} findings generated, {} unique rules fired".format(
         len(findings), len(rule_names)))
     print("[selftest] All {} expected detections verified".format(len(expected)))
+    assert _parse_ts("1767225600.5") == datetime(2026, 1, 1, 0, 0, 0, 500000)
+    assert _parse_ts("2026-01-01T02:00:00+02:00") == datetime(2026, 1, 1)
+    assert parse_netstat_input("tcp 0 0 10.0.0.5:5000 203.0.113.9:4444 ESTABLISHED")[0]["dst_port"] == 4444
+    assert not detect_domain_fronting([{"tls_sni": "a.example", "http_host": "a.example:443"}])
     print("SELFTEST OK")
     sys.exit(0)
 

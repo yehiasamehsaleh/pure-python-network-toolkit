@@ -428,20 +428,22 @@ function analyzeTshark(filePath) {
   }
 
   // ACK storm detection
-  const ackBursts = {};
+  const ackBursts = {}; // same connection, same SEQ and same ACK: an ordinary download also sends many empty ACKs, but they advance
   const RST = 0x04, ACK_FLAG = 0x10, SYN_FLAG = 0x02, FIN_FLAG = 0x01;
   for (const p of packets) {
     if (p.len > 0) continue;
     if (!(p.flags & ACK_FLAG) || (p.flags & (SYN_FLAG | FIN_FLAG | RST))) continue;
     const key = connKey(p);
-    if (!(key in ackBursts)) ackBursts[key] = [];
-    ackBursts[key].push(p.frame);
+    const still = `${key}|${p.seq}|${p.ack}`;
+    if (!(still in ackBursts)) ackBursts[still] = [];
+    ackBursts[still].push(p.frame);
   }
-  for (const [key, frames] of Object.entries(ackBursts)) {
+  for (const [still, frames] of Object.entries(ackBursts)) {
+    const key = still.split('|')[0];
     if (frames.length >= 20) {
       findings.push({
         indicator: 'ACK_STORM', severity: 'HIGH',
-        detail: `${frames.length} zero-length ACKs on ${key} (frames ${frames[0]}-${frames[frames.length - 1]})`,
+        detail: `${frames.length} zero-length ACKs with unchanged SEQ and ACK on ${key} (frames ${frames[0]}-${frames[frames.length - 1]})`,
         connection: key, frames: frames.slice(0, 10)
       });
     }
@@ -603,6 +605,11 @@ function selftest() {
   const sids = suriSigs.map(s => { const m = s.rule.match(/sid:(\d+)/); return m ? m[1] : null; });
   console.assert(new Set(sids).size === sids.length, 'Signature SIDs unique'); pass++;
 
+  { // the empty ACKs of a download advance; those of a storm stand still
+    const f = require('path').join(require('os').tmpdir(), `tcp-hijack-selftest-${process.pid}.tsv`);
+    const kinds = (ack) => { fs.writeFileSync(f, 'frame.number\tip.src\tip.dst\ttcp.srcport\ttcp.dstport\ttcp.seq\ttcp.ack\ttcp.flags\tip.ttl\ttcp.len\tip.id\n' + Array.from({ length: 40 }, (_, i) => `${i + 1}\ta\tb\t1\t2\t1\t${ack(i)}\t0x0010\t64\t0\t${i + 1}`).join('\n')); return analyzeTshark(f).findings.map((x) => x.indicator).join(); };
+    try { console.assert(kinds((i) => i * 1000) === '' && kinds(() => 9) === 'ACK_STORM', 'download is no ACK storm'); pass++; } finally { fs.unlinkSync(f); }
+  }
   console.log('SELFTEST OK: ' + pass + ' assertions passed');
   return pass;
 }

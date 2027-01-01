@@ -40,15 +40,15 @@
 
 // ---- column aliases (canonical -> accepted header names, all lower-case) ----
 const COLS = {
-  saddr:   ['saddr', 'src_ip', 'srcaddr', 'sip', 'srcip', 'src', 'source'],
-  daddr:   ['daddr', 'dst_ip', 'dstaddr', 'dip', 'dstip', 'dst', 'dest', 'destination'],
-  sport:   ['sport', 'src_port', 'srcport', 'spt'],
-  dport:   ['dport', 'dst_port', 'dstport', 'dpt'],
-  proto:   ['proto', 'protocol', 'pr'],
+  saddr:   ['saddr', 'src_ip', 'srcaddr', 'sip', 'srcip', 'src', 'source', 'sa', 'id.orig_h'],
+  daddr:   ['daddr', 'dst_ip', 'dstaddr', 'dip', 'dstip', 'dst', 'dest', 'destination', 'da', 'id.resp_h'],
+  sport:   ['sport', 'src_port', 'srcport', 'spt', 'sp', 'id.orig_p'],
+  dport:   ['dport', 'dst_port', 'dstport', 'dpt', 'dp', 'id.resp_p'],
+  proto:   ['proto', 'protocol', 'pr', 'pro'],
   start:   ['start', 'stime', 'starttime', 'start_time', 'first', 'ts', 'timestamp', 'time'],
-  end:     ['end', 'etime', 'endtime', 'end_time', 'last'],
-  packets: ['packets', 'pkts', 'pkt', 'packet'],
-  bytes:   ['bytes', 'octets', 'byte', 'bytecount'],
+  end:     ['end', 'etime', 'endtime', 'end_time', 'last', 'te'],
+  packets: ['packets', 'pkts', 'pkt', 'packet', 'ipkt'],
+  bytes:   ['bytes', 'octets', 'byte', 'bytecount', 'ibyt'],
 };
 const ALIAS_TO_CANON = (() => { const m = {}; for (const c in COLS) for (const a of COLS[c]) m[a] = c; return m; })();
 
@@ -74,7 +74,8 @@ function parseTime(v) {
     if (n > 1e11) n = n / 1000; // 11+ digit integer is epoch milliseconds
     return n;
   }
-  let iso = s.replace(' ', 'T');           // "2024-01-15 08:00" -> "2024-01-15T08:00"
+  // SiLK writes 2024/01/15T08:00:00, nfdump 2024-01-15 08:00:00; both without a zone, read as UTC
+  let iso = s.replace(/^(\d{4})\/(\d{1,2})\/(\d{1,2})/, '$1-$2-$3').replace(' ', 'T');
   if (iso.indexOf('T') !== -1 && !/([zZ]|[+-]\d{2}:?\d{2})$/.test(iso)) iso += 'Z'; // force UTC
   const ms = Date.parse(iso);
   return Number.isNaN(ms) ? NaN : ms / 1000;
@@ -120,14 +121,16 @@ function barStr(value, max, width) {
 
 // ---- flow record parsing ----
 function parseFlows(text) {
-  const lines = String(text).split(/\r?\n/).filter((l) => l.trim() !== '' && !l.trim().startsWith('#'));
+  // Zeek has its column names in the #fields line
+  const lines = String(text).replace(/^#fields\t/m, '').split(/\r?\n/).filter((l) => l.trim() !== '' && !l.trim().startsWith('#'));
   if (!lines.length) return { flows: [], idx: {}, header: [] };
-  const header = lines[0].split('\t').map((h) => h.trim().toLowerCase());
+  const delim = lines[0].includes('\t') ? '\t' : lines[0].includes('|') ? '|' : ','; // | = rwcut of SiLK, comma = nfdump
+  const header = lines[0].split(delim).map((h) => h.trim().toLowerCase());
   const idx = {};
   header.forEach((h, i) => { const c = ALIAS_TO_CANON[h]; if (c !== undefined && idx[c] === undefined) idx[c] = i; });
   const flows = [];
   for (let i = 1; i < lines.length; i++) {
-    const f = lines[i].split('\t');
+    const f = lines[i].split(delim);
     const get = (c) => (idx[c] !== undefined && f[idx[c]] !== undefined ? String(f[idx[c]]).trim() : '');
     flows.push({
       saddr: get('saddr'), daddr: get('daddr'),
@@ -313,6 +316,10 @@ function parseArgs(argv) {
 
 function run(text, o) {
   const parsed = parseFlows(text);
+  if (parsed.header.length && !Object.keys(parsed.idx).length) return { kind: 'error', error: 'NOT ANALYZED: no known column in the header line: ' + parsed.header.join(' ').slice(0, 100) };
+  const parts = o.filter ? String(o.filter).split(/[,;]/).filter((p) => p.trim()) : [];
+  const unread = parts.filter((p) => !parseFilter(p).some((c) => COLS[c.field]));
+  if (unread.length) return { kind: 'error', error: `filter "${unread[0].trim()}" is not of the form column=value (columns: ${Object.keys(COLS).join(' ')})` };
   const flows = applyFilter(parsed.flows, o.filter);
   if (o.mode === 'top-talkers') {
     const t = topTalkers(flows, o.topN, o.by, o.direction);
@@ -485,6 +492,15 @@ function selftest() {
 
   // (24) bad interval surfaced as an error, not a crash
   ck('24: run bad interval -> error kind', run(tsv, { mode: 'time-bins', interval: 'nope', width: 32 }).kind === 'error');
+
+  {
+    const silk = 'sIP|dIP|sPort|dPort|pro|packets|bytes|sTime|\n10.0.0.5|192.0.2.1|40000|443|6|1|40|2024/01/15T08:10:00.000|\n';
+    const bins = run(silk, { mode: 'time-bins', interval: '1h', width: 10 }).data;
+    ck('rwcut output', bins.length === 1 && bins[0].label === '2024-01-15 08:00' && bins[0].bytes === 40, bins);
+    ck('a filter that cannot be read is an error', run(silk, { mode: 'protocol-dist', filter: 'proto:tcp' }).kind === 'error' && run(silk, { mode: 'protocol-dist', filter: 'foo=1' }).kind === 'error');
+    ck('a filter by column works', run(silk, { mode: 'protocol-dist', filter: 'proto=tcp' }).data.length === 1 && run(silk, { mode: 'protocol-dist', filter: 'proto=udp' }).data.length === 0);
+    ck('unknown columns are an error', run('foo\tbar\n1\t2\n', { mode: 'protocol-dist' }).kind === 'error');
+  }
 
   console.log(fails ? `SELFTEST FAILED (${fails})` : 'SELFTEST OK');
   process.exit(fails ? 1 : 0);

@@ -139,14 +139,16 @@ function articulationPoints(adj) {
   const bridges = [];
   const dfs = (u) => {
     visited[u] = true; disc[u] = low[u] = timer++; let children = 0;
+    let back = parent[u] == null; // the link to the parent is listed here too: skip it once, a second one is a real way back
     for (const { to: v } of adj[u]) {
+      if (!back && v === parent[u]) { back = true; continue; }
       if (!visited[v]) {
         children++; parent[v] = u; dfs(v);
         low[u] = Math.min(low[u], low[v]);
         if (parent[u] == null && children > 1) ap.add(u);
         if (parent[u] != null && low[v] >= disc[u]) ap.add(u);
         if (low[v] > disc[u]) bridges.push([u, v]);
-      } else if (v !== parent[u]) {
+      } else {
         low[u] = Math.min(low[u], disc[v]);
       }
     }
@@ -242,6 +244,8 @@ function selftest() {
   const y2 = parseYamlTopo('edges:\n- src: P\n  dst: Q\n  directed: true\n');
   ok('YAML missing cost defaults to 1', y2.edges[0].cost === 1);
 
+  { const t = { nodes: ['A', 'B', 'C'], edges: [{ src: 'A', dst: 'B', cost: 1 }, { src: 'A', dst: 'B', cost: 1 }, { src: 'B', dst: 'C', cost: 1 }] };
+    ok('a doubled link is no single point of failure', articulationPoints(buildAdj(t, true)).bridges.map((b) => b.join('')).join() === 'BC'); }
   console.log(pass + '/' + (pass + fail) + ' checks passed');
   if (fail) { console.log('SELFTEST FAILED'); process.exit(1); }
   console.log('SELFTEST OK');

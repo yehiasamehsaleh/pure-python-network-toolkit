@@ -58,6 +58,7 @@ function parsePcapng(buf) {
 
   const interfaces = []; // link types per interface
   const packets = [];
+  let firstInterface = 0;
   let offset = 0;
 
   while (offset + 8 <= buf.length) {
@@ -66,7 +67,8 @@ function parsePcapng(buf) {
     if (blockLen < 12 || offset + blockLen > buf.length) break;
 
     if (blockType === BT_SHB) {
-      // Section Header Block: skip, byte order already determined
+      // Section Header Block: interfaces are numbered anew in each section
+      firstInterface = interfaces.length;
     } else if (blockType === BT_IDB) {
       // Interface Description Block
       const linkType = r16(offset + 8);
@@ -82,7 +84,8 @@ function parsePcapng(buf) {
       const dataStart = offset + 28;
       if (dataStart + capturedLen <= buf.length) {
         const data = buf.subarray(dataStart, dataStart + capturedLen);
-        const linkType = interfaces[ifId] ? interfaces[ifId].linkType : 1;
+        const itf = interfaces[firstInterface + ifId];
+        const linkType = itf ? itf.linkType : 1;
         packets.push({ ifId, tsHigh, tsLow, capturedLen, origLen, data, linkType });
       }
     } else if (blockType === BT_SPB) {
@@ -92,7 +95,8 @@ function parsePcapng(buf) {
       const dataStart = offset + 12;
       if (dataStart + capturedLen <= buf.length) {
         const data = buf.subarray(dataStart, dataStart + capturedLen);
-        const linkType = interfaces[0] ? interfaces[0].linkType : 1;
+        const itf = interfaces[firstInterface];
+        const linkType = itf ? itf.linkType : 1;
         packets.push({ ifId: 0, tsHigh: 0, tsLow: 0, capturedLen, origLen, data, linkType });
       }
     }
@@ -130,7 +134,7 @@ function parseIPv4(data) {
   const proto = data[9];
   const src = `${data[12]}.${data[13]}.${data[14]}.${data[15]}`;
   const dst = `${data[16]}.${data[17]}.${data[18]}.${data[19]}`;
-  const payload = data.subarray(ihl, Math.min(totalLen, data.length));
+  const payload = data.subarray(ihl, totalLen >= ihl ? totalLen : data.length); // 0 = offloaded, unknown
   return { proto, src, dst, payload };
 }
 
@@ -152,6 +156,32 @@ function parseUDP(data) {
   const length = data.readUInt16BE(4);
   const payload = data.subarray(8, Math.min(length, data.length));
   return { srcPort, dstPort, length, payload };
+}
+
+// The IPv4 packet inside a captured frame, or null. Handles Ethernet with VLAN tags (1), raw IP (101, 12, 14, 228),
+// Linux cooked (113, 276) and loopback (0, 108).
+function unwrapLink(frame, linkType) {
+  if (linkType === 1) return parseEthernet(frame);
+  const skip = { 101: 0, 12: 0, 14: 0, 228: 0, 113: 16, 276: 20, 0: 4, 108: 4 }[linkType];
+  if (skip === undefined || frame.length < skip + 20 || frame[skip] >> 4 !== 4) return null;
+  return { etherType: ETHERTYPE_IPV4, payload: frame.subarray(skip) };
+}
+
+// One direction of a TCP connection from its segments [{seq, data}]: ordered by sequence number (which can run
+// over 2^32), with repeated and overlapping bytes taken once.
+function joinSegments(segments) {
+  if (!segments.length) return Buffer.alloc(0);
+  const base = segments[0].seq;
+  const list = segments.map((s) => ({ at: (s.seq - base) | 0, data: s.data })).sort((a, b) => a.at - b.at || b.data.length - a.data.length);
+  const out = [];
+  let next = list[0].at;
+  for (const s of list) {
+    const old = next - s.at;                       // bytes of this segment that are there already
+    if (old >= s.data.length) continue;
+    out.push(old > 0 ? s.data.subarray(old) : s.data);
+    next = s.at + s.data.length;
+  }
+  return Buffer.concat(out);
 }
 
 // ---------------------------------------------------------------------------
@@ -337,24 +367,91 @@ function extractHTTPBasic(payload) {
   return { user, password: passParts.join(':') };
 }
 
+// The directions of a connection, one after the other, without control characters
+const streamText = (parts) => parts.map(p => p.toString('latin1').replace(/[^\x0a\x0d\x20-\x7e\xa0-\xff]/g, '')).join('\n');
+
 // FTP USER/PASS extraction
 function extractFTPCreds(tcpStreams) {
   const creds = [];
   for (const key of Object.keys(tcpStreams)) {
-    const stream = tcpStreams[key];
-    const text = stream.map(p => p.toString('ascii').replace(/[^\x0a\x0d\x20-\x7e]/g, '')).join('');
-    const userMatch = text.match(/USER\s+(\S+)/i);
-    const passMatch = text.match(/PASS\s+(\S+)/i);
+    const text = streamText(tcpStreams[key]);
+    if (/^\+OK/m.test(text) || /-110$|^110-|-110-/.test(key)) continue; // a POP3 server: see extractPOP3APOP
+    const userMatch = text.match(/^USER[ \t]+([^\r\n]+)/im);
+    const passMatch = text.match(/^PASS[ \t]+([^\r\n]+)/im);
     if (userMatch) {
-      creds.push({ protocol: 'FTP', user: userMatch[1], password: passMatch ? passMatch[1] : '(no PASS)' });
+      creds.push({ protocol: 'FTP', user: userMatch[1].trim(), password: passMatch ? passMatch[1].trim() : '(no PASS)' });
     }
   }
   return creds;
 }
 
+// Kerberos over TCP: each message has its length (4 bytes) in front and can be spread over many segments
+function kerberosRecords(data) {
+  const out = [];
+  for (let at = 0; at + 4 < data.length;) {
+    const n = data.readUInt32BE(at);
+    if (n === 0 || at + 4 + n > data.length) break;
+    out.push(data.subarray(at + 4, at + 4 + n));
+    at += 4 + n;
+  }
+  return out;
+}
+
+// hashcat lines. RC4 (23) has a 16-byte checksum in front of the data, AES (17, 18) a 12-byte one behind it.
+// In a TGS-REP the ticket is encrypted with the key of the SERVICE account. For AES the account name is part of the
+// salt, but it is not in the message: put it in place of the user name before cracking.
+function kerberosLine(type, etype, user, realm, spn, cipher) {
+  const h = cipher.toString('hex'), tgs = type === 'TGS-REP';
+  if (etype === 17 || etype === 18) {
+    return { mode: (tgs ? 19600 : 32100) + (etype === 18 ? 100 : 0), line: `$krb5${tgs ? 'tgs' : 'asrep'}$${etype}$${user}$${realm}$${h.slice(-24)}$${h.slice(0, -24)}` };
+  }
+  return tgs
+    ? { mode: 13100, line: `$krb5tgs$${etype}$*${user}$${realm}$${spn}*$${h.slice(0, 32)}$${h.slice(32)}` }
+    : { mode: 18200, line: `$krb5asrep$${etype}$${user}@${realm}:${h.slice(0, 32)}$${h.slice(32)}` };
+}
+
+// One DER element at off: { tag, start, end }, or null
+function der(buf, off) {
+  if (off + 2 > buf.length) return null;
+  let n = buf[off + 1], start = off + 2;
+  if (n & 0x80) { const k = n & 0x7f; if (k === 0 || k > 4 || start + k > buf.length) return null; n = buf.readUIntBE(start, k); start += k; }
+  return start + n <= buf.length ? { tag: buf[off], start, end: start + n } : null;
+}
+// The content of field [num] of the SEQUENCE el
+function derField(buf, el, num) {
+  for (let at = el ? el.start : 0; el && at < el.end;) {
+    const e = der(buf, at);
+    if (!e) return null;
+    if (e.tag === 0xa0 + num) return der(buf, e.start);
+    at = e.end;
+  }
+  return null;
+}
+
+// AS-REP (0x6b) or TGS-REP (0x6d), RFC 4120 KDC-REP: crealm [3], cname [4], ticket [5], enc-part [6]
+function kerberosHash(buf) {
+  const app = der(buf, 0);
+  if (!app || (app.tag !== 0x6b && app.tag !== 0x6d)) return null;
+  const text = (e) => (e ? buf.toString('latin1', e.start, e.end) : '');
+  const names = (e) => { const list = derField(buf, e, 1), out = []; for (let at = list ? list.start : 0; list && at < list.end;) { const x = der(buf, at); if (!x) break; out.push(text(x)); at = x.end; } return out; };
+  const body = der(buf, app.start);
+  const type = app.tag === 0x6b ? 'AS-REP' : 'TGS-REP';
+  const realm = text(derField(buf, body, 3)), principals = names(derField(buf, body, 4));
+  const appTicket = derField(buf, body, 5), ticket = appTicket && der(buf, appTicket.start);
+  const spn = names(derField(buf, ticket, 2)).join('/');
+  const enc = type === 'AS-REP' ? derField(buf, body, 6) : derField(buf, ticket, 3);
+  const e = derField(buf, enc, 0), c = derField(buf, enc, 2);
+  if (!e || !c || c.end - c.start <= 16) return null;
+  const etype = buf.readUIntBE(e.start, e.end - e.start);
+  const h = kerberosLine(type, etype, principals[0] || '', realm, spn, buf.subarray(c.start, c.end));
+  return { type, realm, principals, spn, etype, hashcatFormat: h.line, hashcatMode: h.mode };
+}
+
 // Kerberos AS-REP hash extraction (hashcat mode 18200 - AS-REP Roasting)
 // and TGS-REP (hashcat mode 13100 - Kerberoasting)
 function extractKerberos(udpPayload) {
+  const hash = kerberosHash(udpPayload);
+  if (hash) return [hash];
   const results = [];
   // Kerberos uses ASN.1 DER. We look for known patterns in the binary.
   // AS-REP: application tag [11] (0x6B)
@@ -396,68 +493,48 @@ function extractKerberos(udpPayload) {
   return results;
 }
 
-// NTLMv2 challenge-response extraction
-function extractNTLM(tcpPayload) {
-  const results = [];
-  // NTLMSSP signature
-  const ntlmSig = Buffer.from('NTLMSSP\x00');
-  let pos = 0;
+// Names are UTF-16 when the message says so (NEGOTIATE_UNICODE, bit 0 of the flags at offset 60), else OEM text.
+// Some senders leave the flags empty: a zero in every second byte is UTF-16 all the same.
+function decodeName(raw, msg) {
+  const unicode = msg.length >= 64 && (msg.readUInt32LE(60) & 1) === 1;
+  return raw.toString(unicode || (raw.length >= 2 && raw[1] === 0) ? 'utf16le' : 'latin1');
+}
 
-  while (pos < tcpPayload.length - 8) {
-    const idx = tcpPayload.indexOf(ntlmSig, pos);
-    if (idx === -1) break;
-
-    const msgType = tcpPayload.readUInt32LE(idx + 8);
-
-    if (msgType === 2) {
-      // Type 2 - Challenge message
-      if (idx + 32 <= tcpPayload.length) {
-        const challenge = tcpPayload.subarray(idx + 24, idx + 32).toString('hex');
-        results.push({ type: 'ntlm-challenge', challenge });
-      }
-    } else if (msgType === 3) {
-      // Type 3 - Authenticate message
-      if (idx + 72 <= tcpPayload.length) {
-        // LmChallengeResponse
-        const lmLen = tcpPayload.readUInt16LE(idx + 12);
-        const lmOff = tcpPayload.readUInt32LE(idx + 16);
-        // NtChallengeResponse
-        const ntLen = tcpPayload.readUInt16LE(idx + 20);
-        const ntOff = tcpPayload.readUInt32LE(idx + 24);
-        // Domain
-        const domLen = tcpPayload.readUInt16LE(idx + 28);
-        const domOff = tcpPayload.readUInt32LE(idx + 32);
-        // User
-        const userLen = tcpPayload.readUInt16LE(idx + 36);
-        const userOff = tcpPayload.readUInt32LE(idx + 40);
-        // Workstation
-        const wsLen = tcpPayload.readUInt16LE(idx + 44);
-        const wsOff = tcpPayload.readUInt32LE(idx + 48);
-
-        const domain = tcpPayload.subarray(idx + domOff, idx + domOff + domLen).toString('utf16le');
-        const user = tcpPayload.subarray(idx + userOff, idx + userOff + userLen).toString('utf16le');
-        const workstation = tcpPayload.subarray(idx + wsOff, idx + wsOff + wsLen).toString('utf16le');
-
-        let ntResponse = '';
-        if (ntOff + ntLen <= tcpPayload.length - idx) {
-          ntResponse = tcpPayload.subarray(idx + ntOff, idx + ntOff + ntLen).toString('hex');
-        }
-
-        results.push({
-          type: 'ntlm-auth',
-          domain,
-          user,
-          workstation,
-          ntResponseLen: ntLen,
-          ntResponse,
-        });
-      }
+// All NTLM messages in one direction of a connection, raw (SMB, LDAP) or in base64 (HTTP, mail). A challenge gives
+// { type: 2, challenge }, an answer { type: 3, domain, username, workstation, lm, nt }.
+function ntlmMessages(data) {
+  const sources = [data];
+  for (const m of data.toString('latin1').matchAll(/TlRMTVNTUAA[A-Za-z0-9+/]+/g)) sources.push(Buffer.from(m[0], 'base64'));
+  const out = [];
+  for (const buf of sources) {
+    for (let i = buf.indexOf('NTLMSSP\0'); i !== -1; i = buf.indexOf('NTLMSSP\0', i + 8)) {
+      const msg = buf.subarray(i);
+      if (msg.length < 32) break;
+      const type = msg.readUInt32LE(8);
+      if (type === 2) out.push({ type, challenge: msg.subarray(24, 32).toString('hex') });
+      if (type !== 3 || msg.length < 52) continue;
+      const field = (at) => { const n = msg.readUInt16LE(at), o = msg.readUInt32LE(at + 4); return o + n <= msg.length ? msg.subarray(o, o + n) : null; };
+      const [lm, nt, dom, user, ws] = [12, 20, 28, 36, 44].map(field);
+      if (!nt || !dom || !user || nt.length < 16) continue;
+      out.push({ type, domain: decodeName(dom, msg), username: decodeName(user, msg), workstation: ws ? decodeName(ws, msg) : '', lm: lm || Buffer.alloc(0), nt });
     }
-
-    pos = idx + 1;
   }
+  return out;
+}
 
-  return results;
+// hashcat line: a 24-byte answer is NTLMv1 (mode 5500), a longer one NTLMv2 (mode 5600)
+function ntlmLine(a, challenge) {
+  const nt = a.nt.toString('hex');
+  return a.nt.length === 24
+    ? { mode: 5500, line: `${a.username}::${a.domain}:${a.lm.toString('hex')}:${nt}:${challenge}` }
+    : { mode: 5600, line: `${a.username}::${a.domain}:${challenge}:${nt.slice(0, 32)}:${nt.slice(32)}` };
+}
+
+// NTLM challenges and answers in one direction of a connection
+function extractNTLM(tcpPayload) {
+  return ntlmMessages(tcpPayload).map((m) => (m.type === 2
+    ? { type: 'ntlm-challenge', challenge: m.challenge }
+    : { type: 'ntlm-auth', domain: m.domain, user: m.username, workstation: m.workstation, lmResponse: m.lm.toString('hex'), ntResponseLen: m.nt.length, ntResponse: m.nt.toString('hex') }));
 }
 
 // OSPF MD5 auth key extraction
@@ -496,7 +573,7 @@ function extractOSPF(ipPayload) {
       cryptoSeqNum,
       md5Digest,
       packetLength: length,
-      note: 'Crack with: john --format=ospf ospf_hash.txt or hashcat -m 25800',
+      note: 'Crack with: ospf-crack.js, or john --format=net-md5',
     };
   } else if (authType === 1) {
     // Simple password
@@ -518,8 +595,8 @@ function extractOSPF(ipPayload) {
 function extractPOP3APOP(tcpStreams) {
   const results = [];
   for (const key of Object.keys(tcpStreams)) {
-    const stream = tcpStreams[key];
-    const text = stream.map(p => p.toString('ascii').replace(/[^\x0a\x0d\x20-\x7e]/g, '')).join('\n');
+    const text = streamText(tcpStreams[key]);
+    if (!/^\+OK/m.test(text) && !/-110$|^110-|-110-/.test(key)) continue; // not a POP3 server
 
     // APOP: server sends +OK ... <timestamp@host>, client sends APOP user md5hash
     const bannerMatch = text.match(/\+OK[^\n]*(<[^>]+>)/);
@@ -531,15 +608,15 @@ function extractPOP3APOP(tcpStreams) {
         challenge: bannerMatch[1],
         user: apopMatch[1],
         md5Response: apopMatch[2],
-        note: 'MD5(challenge + password) = response. Crack: hashcat -m 10 response:challenge',
+        note: 'MD5(challenge + password) = response. Crack: hashcat -m 20 response:challenge',
       });
     }
 
     // Regular POP3 USER/PASS
-    const userMatch = text.match(/USER\s+(\S+)/i);
-    const passMatch = text.match(/PASS\s+(\S+)/i);
+    const userMatch = text.match(/^USER[ \t]+([^\r\n]+)/im);
+    const passMatch = text.match(/^PASS[ \t]+([^\r\n]+)/im);
     if (userMatch && passMatch) {
-      results.push({ protocol: 'POP3', user: userMatch[1], password: passMatch[1] });
+      results.push({ protocol: 'POP3', user: userMatch[1].trim(), password: passMatch[1].trim() });
     }
   }
   return results;
@@ -566,6 +643,7 @@ function analyze(buf, opts) {
   };
 
   // Build TCP streams for multi-packet protocol extraction
+  const connections = {};
   const tcpStreams = {};
 
   for (let i = 0; i < pcapng.packets.length; i++) {
@@ -573,17 +651,8 @@ function analyze(buf, opts) {
 
     // Parse based on link type
     let ethPayload;
-    if (pkt.linkType === 1) {
-      // Ethernet
-      const eth = parseEthernet(pkt.data);
-      if (!eth) continue;
-      ethPayload = eth;
-    } else if (pkt.linkType === 101) {
-      // Raw IP
-      ethPayload = { etherType: ETHERTYPE_IPV4, payload: pkt.data };
-    } else {
-      continue;
-    }
+    ethPayload = unwrapLink(pkt.data, pkt.linkType);
+    if (!ethPayload) { results.summary.notRead = (results.summary.notRead || 0) + 1; continue; }
 
     if (ethPayload.etherType !== ETHERTYPE_IPV4) continue;
 
@@ -611,28 +680,13 @@ function analyze(buf, opts) {
       const tcp = parseTCP(ip.payload);
       if (!tcp || tcp.payload.length === 0) continue;
 
-      // Track TCP streams
-      const streamKey = [ip.src, tcp.srcPort, ip.dst, tcp.dstPort].sort().join('-');
-      if (!tcpStreams[streamKey]) tcpStreams[streamKey] = [];
-      tcpStreams[streamKey].push(tcp.payload);
-
-      // HTTP Basic Auth
-      if (opts.creds || opts.all) {
-        const basic = extractHTTPBasic(tcp.payload);
-        if (basic) results.creds.push({ protocol: 'HTTP-Basic', ...basic });
-      }
-
-      // NTLM
-      if (opts.ntlm || opts.all) {
-        const ntlmResults = extractNTLM(tcp.payload);
-        results.ntlm.push(...ntlmResults);
-      }
-
-      // Kerberos over TCP (port 88)
-      if ((opts.kerberos || opts.all) && (tcp.srcPort === 88 || tcp.dstPort === 88)) {
-        const kResults = extractKerberos(tcp.payload);
-        results.kerberos.push(...kResults);
-      }
+      // Segments by connection and direction; read when all packets are in
+      const from = `${ip.src}-${tcp.srcPort}`, to = `${ip.dst}-${tcp.dstPort}`;
+      const streamKey = from < to ? `${from}-${to}` : `${to}-${from}`;
+      if (!connections[streamKey]) connections[streamKey] = {};
+      const sides = connections[streamKey];
+      if (!sides[from]) sides[from] = { srcPort: tcp.srcPort, dstPort: tcp.dstPort, segments: [] };
+      sides[from].segments.push({ seq: tcp.seqNum, data: tcp.payload });
     }
 
     // UDP protocols
@@ -652,6 +706,35 @@ function analyze(buf, opts) {
         results.kerberos.push(...kResults);
       }
     }
+  }
+
+  for (const [key, sides] of Object.entries(connections)) {
+    const dirs = Object.values(sides).map((x) => ({ ...x, data: joinSegments(x.segments) }));
+    tcpStreams[key] = dirs.map((d) => d.data);
+    const ntlm = [];
+    for (const d of dirs) {
+      if (opts.creds || opts.all) {
+        const seen = new Set();
+        for (const m of d.data.toString('latin1').matchAll(/Authorization:\s*Basic\s+[A-Za-z0-9+/=]+/gi)) {
+          const basic = seen.has(m[0]) ? null : extractHTTPBasic(Buffer.from(m[0]));
+          seen.add(m[0]);
+          if (basic) results.creds.push({ protocol: 'HTTP-Basic', ...basic });
+        }
+      }
+      if (opts.ntlm || opts.all) ntlm.push(...extractNTLM(d.data));
+      if ((opts.kerberos || opts.all) && (d.srcPort === 88 || d.dstPort === 88)) {
+        for (const m of kerberosRecords(d.data)) results.kerberos.push(...extractKerberos(m));
+      }
+    }
+    // The first answer of a connection belongs to its first challenge, the second to the second
+    const challenges = ntlm.filter((n) => n.type === 'ntlm-challenge');
+    ntlm.filter((n) => n.type === 'ntlm-auth').forEach((a, i) => {
+      if (!challenges.length) return;
+      const h = ntlmLine({ username: a.user, domain: a.domain, lm: Buffer.from(a.lmResponse, 'hex'), nt: Buffer.from(a.ntResponse, 'hex') }, challenges[Math.min(i, challenges.length - 1)].challenge);
+      a.hashcatFormat = h.line;
+      a.hashcatMode = h.mode;
+    });
+    results.ntlm.push(...ntlm);
   }
 
   // Multi-packet protocol extraction
@@ -674,24 +757,6 @@ function analyze(buf, opts) {
     });
   }
 
-  // Pair NTLM challenges with auth messages for hashcat format
-  if (results.ntlm.length > 0) {
-    const challenges = results.ntlm.filter(n => n.type === 'ntlm-challenge');
-    const auths = results.ntlm.filter(n => n.type === 'ntlm-auth');
-    if (challenges.length > 0 && auths.length > 0) {
-      for (const auth of auths) {
-        const challenge = challenges[0]; // pair with first challenge
-        if (auth.ntResponseLen > 24) {
-          // NTLMv2
-          const ntProofStr = auth.ntResponse.substring(0, 32);
-          const blob = auth.ntResponse.substring(32);
-          auth.hashcatFormat = `${auth.user}::${auth.domain}:${challenge.challenge}:${ntProofStr}:${blob}`;
-          auth.hashcatMode = 5600;
-        }
-      }
-    }
-  }
-
   return results;
 }
 
@@ -701,6 +766,7 @@ function formatOutput(results, opts) {
   const lines = [];
   lines.push(`pcapng: ${results.summary.interfaces} interface(s), ${results.summary.packets} packets`);
   lines.push(`Link types: ${results.summary.linkTypes.join(', ')}`);
+  if (results.summary.notRead) lines.push(`NOT READ: ${results.summary.notRead} packet(s) with another link type or without IPv4`);
   lines.push('');
 
   if (results.creds.length > 0) {
@@ -724,6 +790,7 @@ function formatOutput(results, opts) {
     for (const k of results.kerberos) {
       lines.push(`  [${k.type}] realm=${k.realm} principals=[${k.principals.join(', ')}]`);
       if (k.note) lines.push(`  ${k.note}`);
+      if (k.hashcatFormat) lines.push(`  Hashcat (mode ${k.hashcatMode}): ${k.hashcatFormat}`);
     }
     lines.push('');
   }
@@ -737,7 +804,7 @@ function formatOutput(results, opts) {
         lines.push(`  Auth: ${n.domain}\\${n.user} (${n.workstation})`);
         lines.push(`  NT Response (${n.ntResponseLen} bytes): ${n.ntResponse.substring(0, 64)}...`);
         if (n.hashcatFormat) {
-          lines.push(`  Hashcat (mode ${n.hashcatMode}): ${n.hashcatFormat.substring(0, 100)}...`);
+          lines.push(`  Hashcat (mode ${n.hashcatMode}): ${n.hashcatFormat}`);
         }
       }
     }
@@ -1032,6 +1099,37 @@ function selftest() {
   vlanEth[18] = 0x45; // IPv4
   const vlanParsed = parseEthernet(vlanEth);
   assert(vlanParsed && vlanParsed.etherType === ETHERTYPE_IPV4, 'VLAN tag parsed');
+
+  // As in real captures: small segments, each answered by an acknowledgement filled up to 60 bytes
+  {
+    const talk = (port, parts, cport) => {
+      const q = [1000, 5000], out = [];
+      const send = (srv, d) => {
+        const p = Buffer.alloc(Math.max(60, 54 + d.length)); p[12] = 8; p[14] = 0x45; p.writeUInt16BE(40 + d.length, 16); p[23] = 6;
+        Buffer.from(srv ? [10, 0, 0, 9, 10, 0, 0, 5] : [10, 0, 0, 5, 10, 0, 0, 9]).copy(p, 26);
+        p.writeUInt16BE(srv ? port : cport || 40000, 34); p.writeUInt16BE(srv ? cport || 40000 : port, 36); p.writeUInt32BE(q[+srv], 38); p[46] = 0x50; d.copy(p, 54);
+        out.push(p); q[+srv] += d.length;
+      };
+      for (const [srv, d] of parts) for (let i = 0; i < d.length; i += 7) { send(srv, Buffer.from(d).subarray(i, i + 7)); send(srv, Buffer.alloc(0)); }
+      return out;
+    };
+    const run = (pk) => analyze(buildPcapng(pk), { all: true });
+    const ftp = run(talk(21, [[true, '220 x\r\n'], [false, 'USER bob\r\nPASS a b\r\n']]));
+    assert(JSON.stringify(ftp.creds) === '[{"protocol":"FTP","user":"bob","password":"a b"}]' && ftp.pop3.length === 0, 'FTP once, whole password: ' + JSON.stringify([ftp.creds, ftp.pop3]));
+    const pop = run(talk(110, [[true, '+OK <1@h>\r\n'], [false, 'USER bob\r\nPASS x\r\n']]));
+    assert(pop.creds.length === 0 && pop.pop3.length === 1, 'POP3 is not FTP as well');
+    const type2 = (c) => Buffer.concat([Buffer.from('NTLMSSP\0'), Buffer.from([2, 0, 0, 0]), Buffer.alloc(12), Buffer.alloc(8, c), Buffer.alloc(16)]);
+    const type3 = Buffer.alloc(64 + 40 + 7); type3.write('NTLMSSP\0', 'latin1'); type3[8] = 3; type3[60] = 2;
+    [[20, 40, 64], [28, 4, 104], [36, 3, 108]].forEach(([at, n, o]) => { type3.writeUInt16LE(n, at); type3.writeUInt32LE(o, at + 4); }); type3.fill(0x33, 64, 104); type3.write('CORPbob', 104);
+    const two = run([...talk(445, [[true, type2(1)], [false, type3]]), ...talk(445, [[true, type2(2)], [false, type3]], 40001)]).ntlm.filter((x) => x.hashcatFormat).map((x) => x.hashcatFormat);
+    assert(two.length === 2 && two[0] === `bob::CORP:${'01'.repeat(8)}:${'33'.repeat(16)}:${'33'.repeat(24)}` && two[1].includes(':' + '02'.repeat(8) + ':'), 'each login with its own challenge: ' + two.join());
+    const t = (tag, ...c) => { const b = Buffer.concat(c); return Buffer.concat([Buffer.from(b.length < 128 ? [tag, b.length] : [tag, 0x81, b.length]), b]); };
+    const str = (x) => t(0x1b, Buffer.from(x)), num = (n) => t(2, Buffer.from([n])), nm = (x) => t(0x30, t(0xa0, num(1)), t(0xa1, t(0x30, str(x)))), enc = (e, c) => t(0x30, t(0xa0, num(e)), t(0xa2, t(4, c)));
+    const c = Buffer.alloc(40, 0xab), rep = t(0x6b, t(0x30, t(0xa3, str('R.X')), t(0xa4, nm('bob')), t(0xa5, t(0x61, t(0x30, t(0xa3, enc(18, c))))), t(0xa6, enc(23, c))));
+    assert(extractKerberos(rep)[0].hashcatFormat === `$krb5asrep$23$bob@R.X:${'ab'.repeat(16)}$${'ab'.repeat(24)}`, 'AS-REP hash');
+    const sections = Buffer.concat([buildPcapng([], 101), buildPcapng([talk(21, [[false, 'x']])[0]], 1)]);
+    assert(parsePcapng(sections).packets[0].linkType === 1, 'interfaces are numbered anew in a second section');
+  }
 
   console.log(`\npcapng-parser.js selftest: ${pass} passed, ${fail} failed`);
   if (fail === 0) console.log('SELFTEST OK');

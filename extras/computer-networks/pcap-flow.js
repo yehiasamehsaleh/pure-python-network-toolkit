@@ -178,11 +178,13 @@ function analyze(buf) {
       const consumed = s.payload + (s.syn ? 1 : 0) + (s.fin ? 1 : 0);
       const expected = st.next[dir];
       if (expected != null) {
-        if (s.seq > expected) st.loss = true;          // gap => a segment was not captured/lost
-        else if (s.seq + consumed <= expected && consumed > 0) st.retrans = true;
+        // sequence numbers wrap at 2^32, so only the signed distance tells before from after
+        const ahead = (s.seq - expected) | 0;
+        if (ahead > 0) st.loss = true;          // gap => a segment was not captured/lost
+        else if (ahead + consumed <= 0 && consumed > 0) st.retrans = true;
       }
       const end = (s.seq + consumed) >>> 0;
-      if (expected == null || end > expected) st.next[dir] = end;
+      if (expected == null || ((end - expected) | 0) > 0) st.next[dir] = end;
     } else {
       let fl = udp.get(key);
       if (!fl) { fl = { a: ep1, b: ep2, packets: 0, start: s.time, end: s.time }; udp.set(key, fl); }
@@ -292,7 +294,14 @@ function selftest() {
   ok('negative control: clean capture has no loss', clean.streamsWithLoss.length === 0);
 
   console.log(pass + '/' + (pass + fail) + ' checks passed');
+  { const seg = (i, seq) => ({ time: i, data: frame({ proto: 'tcp', src: '10.0.0.1', dst: '10.0.0.2', sp: 5, dp: 80, seq: seq % 2 ** 32, flags: ACK, len: 700, payload: 700 }) });
+    const st = analyze(buildPcap([0, 1, 2, 3].map((i) => seg(i, 2 ** 32 - 1000 + i * 700)), true)).streams[0];
+    ok('a sequence number that wraps is neither loss nor retransmission', !st.loss && !st.retransmission); }
   if (fail) { console.log('SELFTEST FAILED'); process.exit(1); }
+  for (const bad of [['no-such-file.pcap'], ['analyse', 'x']]) {
+    const r = require('child_process').spawnSync(process.execPath, [__filename, ...bad], { encoding: 'utf8', input: '' });
+    if (r.status !== 2) { console.log(`FAIL ${bad.join(' ')} -> exit ${r.status}`); process.exit(1); }
+  }
   console.log('SELFTEST OK');
 }
 
@@ -312,7 +321,7 @@ function main() {
       const r = analyze(fs.readFileSync(file));
       console.log(JSON.stringify(r, null, 2));
     } catch (e) { console.error('error: ' + e.message); process.exit(1); }
-  }
+  } else { console.error(`unknown command: ${args[0]} (use: analyze <capture.pcap>)`); process.exit(2); }
 }
 if (require.main === module) main();
 module.exports = { parseCapture, analyze, buildPcap, frame };

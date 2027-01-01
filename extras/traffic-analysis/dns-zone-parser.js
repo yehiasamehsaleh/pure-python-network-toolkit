@@ -31,55 +31,95 @@ const fs = require('fs');
 // Record parsing
 // ---------------------------------------------------------------------------
 
+// Record types by name; TYPE65 and the like (RFC 3597) are accepted too.
+const KNOWN_TYPES = new Set([
+  'A', 'AAAA', 'CNAME', 'MX', 'NS', 'PTR', 'SOA', 'SRV', 'TXT',
+  'CAA', 'DNSKEY', 'DS', 'HINFO', 'LOC', 'NAPTR', 'RRSIG', 'SPF',
+  'SSHFP', 'TLSA', 'DNAME', 'RP', 'AFSDB', 'CERT', 'IPSECKEY',
+  'NSEC', 'NSEC3', 'NSEC3PARAM', 'CDS', 'CDNSKEY', 'HTTPS', 'SVCB', 'OPENPGPKEY', 'SMIMEA', 'URI',
+  'CSYNC', 'APL', 'DHCID', 'DLV', 'HIP', 'KEY', 'KX', 'SIG', 'WKS', 'EUI48', 'EUI64', 'ZONEMD', 'NULL', 'X25', 'ISDN', 'RT', 'PX', 'GPOS', 'NID', 'L32', 'L64', 'LP',
+]);
+const isType = (t) => t !== undefined && (KNOWN_TYPES.has(t.toUpperCase()) || /^TYPE\d+$/i.test(t));
+const isClass = (t) => t !== undefined && /^(IN|CH|HS|ANY)$/i.test(t);
+
+// "3600", or with units as in "1h30m" (seconds); null when it is no TTL
+function parseTtl(t) {
+  if (t === undefined || !/^(\d+|(\d+[wdhms])+)$/i.test(t)) return null;
+  if (/^\d+$/.test(t)) return parseInt(t, 10);
+  const unit = { w: 604800, d: 86400, h: 3600, m: 60, s: 1 };
+  return [...t.toLowerCase().matchAll(/(\d+)([wdhms])/g)].reduce((sum, m) => sum + m[1] * unit[m[2]], 0);
+}
+
+// Words of a line: a quoted text is one word (with its quotes), ";" outside quotes starts a comment.
+function tokenize(line) {
+  const out = [];
+  const re = /"(?:[^"\\]|\\.)*"?|;.*|(?:[^\s";\\]|\\.)+/g;
+  let m;
+  while ((m = re.exec(line)) !== null) {
+    if (m[0][0] === ';') break;
+    out.push(m[0]);
+  }
+  return out;
+}
+
+const unquote = (t) => t.replace(/^"|"$/g, '').replace(/\\(\d{3}|.)/g, (_, c) => (c.length === 3 ? String.fromCharCode(+c) : c));
+
+// Output of "host": sentences, one per record
+const HOST_LINES = [
+  [/^(\S+) has address (\S+)$/, 'A'], [/^(\S+) has IPv6 address (\S+)$/, 'AAAA'], [/^(\S+) name server (\S+)$/, 'NS'],
+  [/^(\S+) is an alias for (\S+)$/, 'CNAME'], [/^(\S+) mail is handled by (\d+ \S+)$/, 'MX'], [/^(\S+) domain name pointer (\S+)$/, 'PTR'],
+  [/^(\S+) descriptive text (.+)$/, 'TXT'],
+];
+
 // Parse a single DNS record line from dig/host/zone file format
 // Formats handled:
-//   name.  TTL  IN  TYPE  RDATA          (dig AXFR output)
+//   name.  TTL  IN  TYPE  RDATA          (dig AXFR output; TTL and class in either order)
 //   name   TTL  IN  TYPE  RDATA          (without trailing dot)
 //   name        IN  TYPE  RDATA          (no TTL)
-//   name   TYPE RDATA                    (host -l output)
-function parseRecordLine(line) {
+//   name   TYPE RDATA
+//          TYPE RDATA                    (zone file: a line that starts with a space belongs to the name before)
+//   name has address RDATA               (host -l output)
+// ctx (optional) carries origin, default TTL and last name from line to line of a zone file.
+function parseRecordLine(line, ctx) {
+  ctx = ctx || {};
+  const indented = /^\s/.test(line);
   line = line.trim();
   // Skip comments, empty lines, dig noise
   if (!line || line.startsWith(';') || line.startsWith('#')) return null;
-  if (/^Trying\b|^;|^Transfer size:|^Using domain server/i.test(line)) return null;
+  if (/^Trying\b|^Transfer size:|^Using domain server/i.test(line)) return null;
 
-  // Normalize tabs to spaces, collapse multiple spaces
-  const normalized = line.replace(/\t/g, ' ').replace(/ {2,}/g, ' ');
-  const parts = normalized.split(' ');
-  if (parts.length < 3) return null;
+  let parts;
+  const host = HOST_LINES.map(([re, t]) => [line.match(re), t]).find(([m]) => m);
+  if (host) parts = [host[0][1], host[1], ...tokenize(host[0][2])];
+  else parts = tokenize(line);
 
-  let name = parts[0].replace(/\.$/, ''); // strip trailing dot
-  let idx = 1;
+  // A name without a final dot is relative to $ORIGIN when the file has one
+  const full = (n) => {
+    if (n === undefined) return '';
+    if (n === '@') return ctx.origin || '@';
+    return n === '.' ? '.' : n.endsWith('.') ? n.slice(0, -1) : ctx.origin ? n + '.' + ctx.origin : n;
+  };
+  const startsRecord = (i) => { while (i < parts.length && (parseTtl(parts[i]) !== null || isClass(parts[i]))) i++; return isType(parts[i]); };
+
+  let name, idx;
+  if (indented && ctx.name !== undefined && startsRecord(0)) { name = ctx.name; idx = 0; }
+  else { name = full(parts[0]); idx = 1; }
   let ttl = null;
   let cls = null;
-
-  // Try to parse TTL (integer)
-  if (/^\d+$/.test(parts[idx])) {
-    ttl = parseInt(parts[idx], 10);
-    idx++;
+  for (; idx < parts.length; idx++) {
+    if (ttl === null && parseTtl(parts[idx]) !== null) ttl = parseTtl(parts[idx]);
+    else if (cls === null && isClass(parts[idx])) cls = parts[idx].toUpperCase();
+    else break;
   }
 
-  // Try to parse class (IN, CH, HS, ANY)
-  if (idx < parts.length && /^(IN|CH|HS|ANY)$/i.test(parts[idx])) {
-    cls = parts[idx].toUpperCase();
-    idx++;
-  }
-
-  // Record type
-  if (idx >= parts.length) return null;
+  if (!isType(parts[idx]) || idx + 1 >= parts.length) return null;
   const type = parts[idx].toUpperCase();
-  idx++;
-
-  // Known record types
-  const knownTypes = new Set([
-    'A', 'AAAA', 'CNAME', 'MX', 'NS', 'PTR', 'SOA', 'SRV', 'TXT',
-    'CAA', 'DNSKEY', 'DS', 'HINFO', 'LOC', 'NAPTR', 'RRSIG', 'SPF',
-    'SSHFP', 'TLSA', 'DNAME', 'RP', 'AFSDB', 'CERT', 'IPSECKEY',
-  ]);
-  if (!knownTypes.has(type)) return null;
+  ctx.name = name;
+  if (ttl === null && ctx.ttl !== undefined) ttl = ctx.ttl;
 
   // RDATA is the rest
-  const rdata = parts.slice(idx).join(' ').replace(/\.$/, '');
+  const words = parts.slice(idx + 1);
+  const rdata = words.join(' ').replace(/(\S)\.$/, '$1');
 
   const record = { name, type, rdata };
   if (ttl !== null) record.ttl = ttl;
@@ -95,37 +135,36 @@ function parseRecordLine(line) {
     case 'NS':
     case 'PTR':
     case 'DNAME':
-      record.target = rdata.replace(/\.$/, '');
+      record.target = full(words[0]);
       break;
     case 'MX': {
-      const mxParts = rdata.split(/\s+/);
+      const mxParts = words;
       record.priority = parseInt(mxParts[0], 10) || 0;
-      record.exchange = (mxParts[1] || '').replace(/\.$/, '');
+      record.exchange = full(mxParts[1]);
       break;
     }
     case 'SOA': {
-      const soaParts = rdata.split(/\s+/);
-      record.mname = (soaParts[0] || '').replace(/\.$/, '');
-      record.rname = (soaParts[1] || '').replace(/\.$/, '');
+      const soaParts = words;
+      record.mname = full(soaParts[0]);
+      record.rname = full(soaParts[1]);
       record.serial = parseInt(soaParts[2], 10) || 0;
-      record.refresh = parseInt(soaParts[3], 10) || 0;
-      record.retry = parseInt(soaParts[4], 10) || 0;
-      record.expire = parseInt(soaParts[5], 10) || 0;
-      record.minimum = parseInt(soaParts[6], 10) || 0;
+      record.refresh = parseTtl(soaParts[3]) || 0;
+      record.retry = parseTtl(soaParts[4]) || 0;
+      record.expire = parseTtl(soaParts[5]) || 0;
+      record.minimum = parseTtl(soaParts[6]) || 0;
       break;
     }
     case 'SRV': {
-      const srvParts = rdata.split(/\s+/);
+      const srvParts = words;
       record.priority = parseInt(srvParts[0], 10) || 0;
       record.weight = parseInt(srvParts[1], 10) || 0;
       record.port = parseInt(srvParts[2], 10) || 0;
-      record.srvTarget = (srvParts[3] || '').replace(/\.$/, '');
+      record.srvTarget = full(srvParts[3]);
       break;
     }
     case 'TXT': {
-      // TXT records may be quoted
-      const txtMatch = rdata.match(/"(.*)"/);
-      record.text = txtMatch ? txtMatch[1] : rdata;
+      // Several strings of one record are one text (RFC 7208 3.3)
+      record.text = words.some((w) => w[0] === '"') ? words.map(unquote).join('') : rdata;
       // Identify common TXT record purposes
       const txt = record.text.toLowerCase();
       if (txt.startsWith('v=spf1')) record.purpose = 'SPF';
@@ -152,13 +191,39 @@ function parseRecordLine(line) {
 // ---------------------------------------------------------------------------
 // Parse full zone transfer output
 // ---------------------------------------------------------------------------
-function parseZoneTransfer(text) {
-  const lines = text.split(/\r?\n/);
+// skipped (optional array) receives the lines that are neither a record nor a comment.
+function parseZoneTransfer(text, skipped) {
   const records = [];
-  for (const line of lines) {
-    const record = parseRecordLine(line);
+  const ctx = {};
+  let open = 0;
+  let pending = '';
+  for (const raw of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    // Parentheses let a record go over several lines
+    let line = raw;
+    if (open > 0 || (/[()]/.test(raw) && !/^\s*[;#]/.test(raw))) {
+      const words = raw.match(/"(?:[^"\\]|\\.)*"?|;.*|[()]|\s+|(?:[^\s";()\\]|\\.)+/g) || [];
+      for (const w of words) {
+        if (w[0] === ';') break;
+        if (w === '(') open++;
+        else if (w === ')') open = Math.max(0, open - 1);
+        else { pending += w; continue; }
+        pending += ' ';
+      }
+      if (open > 0) { pending += ' '; continue; }
+      line = pending;
+      pending = '';
+    }
+    const dir = line.match(/^\$(ORIGIN|TTL)\s+(\S+)/i);
+    if (dir) {
+      if (dir[1].toUpperCase() === 'TTL') { const t = parseTtl(dir[2]); if (t !== null) ctx.ttl = t; }
+      else ctx.origin = dir[2].endsWith('.') || !ctx.origin ? dir[2].replace(/\.$/, '') : dir[2] + '.' + ctx.origin;
+      continue;
+    }
+    const record = parseRecordLine(line, ctx);
     if (record) records.push(record);
+    else if (skipped && line.trim() && !/^\s*[;#]/.test(line)) skipped.push(line.trim());
   }
+  if (open > 0 && skipped) skipped.push(pending.trim() + ' (parenthesis never closed)');
   return records;
 }
 
@@ -336,6 +401,16 @@ function selftest() {
   assert(dmarcRecs.length === 1, 'DMARC parsed');
   assert(dmarcRecs[0].purpose === 'DMARC', 'DMARC purpose: ' + dmarcRecs[0].purpose);
 
+  // Zone file syntax: names from $ORIGIN and from the line before, TTL units, a record over several lines
+  const zone = parseZoneTransfer('$ORIGIN example.com.\n$TTL 1h\n@ IN SOA ns1 admin (\n 7 ; serial\n 2h 15m 1w 300 )\n  IN NS ns1\nwww IN 5m A 192.0.2.1 ; web\n    AAAA 2001:db8::1\nt TXT "a; b" "  c"\nn NSEC o A RRSIG\n');
+  assert(zone.map((x) => x.name + ' ' + x.type + ' ' + x.ttl).join() === 'example.com SOA 3600,example.com NS 3600,www.example.com A 300,www.example.com AAAA 3600,t.example.com TXT 3600,n.example.com NSEC 3600', 'zone: ' + JSON.stringify(zone));
+  assert(zone[0].mname === 'ns1.example.com' && zone[0].serial === 7 && zone[0].refresh === 7200 && zone[0].minimum === 300, 'SOA over several lines');
+  assert(zone[2].address === '192.0.2.1' && zone[4].text === 'a; b  c', 'comment is cut, text strings are joined');
+  const hostOut = parseZoneTransfer('example.com has address 192.0.2.1\nwww.example.com is an alias for example.com.\nexample.com mail is handled by 10 mx.example.com.');
+  assert(hostOut.map((x) => x.type).join() === 'A,CNAME,MX' && hostOut[2].exchange === 'mx.example.com', 'host output');
+  const left = []; parseZoneTransfer('no record here\n; comment\n', left);
+  assert(left.length === 1, 'a line that is no record is counted');
+
   console.log('SELFTEST OK (' + assertions + ' assertions)');
 }
 
@@ -443,7 +518,10 @@ function main() {
     text = fs.readFileSync(filePath, 'utf8');
   }
 
-  const records = parseZoneTransfer(text);
+  const skipped = [];
+  const records = parseZoneTransfer(text, skipped);
+  if (skipped.length) console.error(`${skipped.length} line(s) were not understood and left out, first: ${skipped[0].slice(0, 100)}`);
+  if (!records.length) { console.error('NOT ANALYZED: no DNS record in the input'); process.exitCode = 2; }
 
   if (jsonMode) {
     if (summaryMode) {

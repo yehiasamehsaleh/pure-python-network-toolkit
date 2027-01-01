@@ -164,14 +164,15 @@ def ks_2samp(a, b):
     fa = fb = 0.0
     d = 0.0
     while i < n1 and j < n2:
-        va = sa[i]
-        vb = sb[j]
-        if va <= vb:
+        # step over ALL copies of the next value in both samples before comparing: with equal values
+        # (rounded times, packet sizes) a gap in between is none
+        v = min(sa[i], sb[j])
+        while i < n1 and sa[i] == v:
             i += 1
-            fa = i / n1
-        if vb <= va:
+        while j < n2 and sb[j] == v:
             j += 1
-            fb = j / n2
+        fa = i / n1
+        fb = j / n2
         gap = abs(fa - fb)
         if gap > d:
             d = gap
@@ -187,8 +188,9 @@ def cohens_d(a, b):
         return 0.0
     v1, v2 = variance(a), variance(b)
     sp2 = ((n1 - 1) * v1 + (n2 - 1) * v2) / (n1 + n2 - 2)
-    if sp2 <= 0:
-        return 0.0
+    if sp2 <= 0:   # two constant samples
+        diff = mean(a) - mean(b)
+        return math.copysign(math.inf, diff) if diff else 0.0
     return (mean(a) - mean(b)) / math.sqrt(sp2)
 
 
@@ -199,8 +201,9 @@ def welch_t(a, b):
         return 0.0, 0.0, float('nan')
     v1, v2 = variance(a), variance(b)
     se2 = v1 / n1 + v2 / n2
-    if se2 <= 0:
-        return 0.0, float(n1 + n2 - 2), 1.0
+    if se2 <= 0:   # two constant samples: equal, or different beyond doubt
+        diff = mean(a) - mean(b)
+        return (math.copysign(math.inf, diff), float(n1 + n2 - 2), 0.0) if diff else (0.0, float(n1 + n2 - 2), 1.0)
     t = (mean(a) - mean(b)) / math.sqrt(se2)
     df = se2 * se2 / ((v1 / n1) ** 2 / (n1 - 1) + (v2 / n2) ** 2 / (n2 - 1))
     return t, df, student_t_two_tailed(t, df)
@@ -323,18 +326,28 @@ def bot_score(feat):
 # ---------------------------------------------------------------------------
 def read_numbers(path):
     out = []
-    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+    skipped = 0
+    with open(path, 'r', encoding='utf-8-sig', errors='replace') as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
             # tolerate "field,field" by taking the first numeric token
-            tok = line.replace(',', ' ').split()[0]
+            tok = (line.replace(',', ' ').split() or [''])[0]
             try:
                 out.append(float(tok))
             except ValueError:
-                continue
+                skipped += 1
+    if skipped:
+        print(f'{path}: {skipped} line(s) are no numbers and were left out', file=sys.stderr)
     return out
+
+
+def finite(x):
+    """JSON has no infinity: such a value becomes a string."""
+    if isinstance(x, dict):
+        return {k: finite(v) for k, v in x.items()}
+    return x if not isinstance(x, float) or math.isfinite(x) else str(x)
 
 
 def analyze(ts_path, sizes_path=None, as_json=False):
@@ -349,7 +362,7 @@ def analyze(ts_path, sizes_path=None, as_json=False):
     result = {'features': feat, 'bot_score': round(score, 4),
               'verdict': label, 'reasons': reasons}
     if as_json:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(finite(result), indent=2))
         return True
     print('Bot-vs-human metadata analysis')
     print('=' * 50)
@@ -390,7 +403,7 @@ def compare(a_path, b_path, as_json=False):
         'distributions_differ': differ,
     }
     if as_json:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(finite(result), indent=2))
         return True
     print('Two-sample distribution comparison')
     print('=' * 50)
@@ -562,6 +575,13 @@ def selftest():
         sys.stdout = old
         os.unlink(ea)
         os.unlink(eb)
+
+    # --- equal values: the gap between the two distributions, worked out by hand
+    ok(ks_2samp([1, 1], [1])[0] == 0, 'KS D of equal values is 0')
+    ok(abs(ks_2samp([1, 1, 2, 3], [1, 2, 2, 2])[0] - 0.25) < 1e-12, 'KS D with repeated values')
+    # --- two constant samples
+    ok(welch_t([5] * 3, [9] * 3)[2] == 0.0 and welch_t([5] * 3, [5] * 3)[2] == 1.0, 'Welch p of constant samples')
+    ok(json.loads(json.dumps(finite({'a': {'t': -math.inf}})))['a']['t'] == '-inf', 'infinite values stay valid JSON')
 
     if failed:
         print(f'\n{checks} checks, {failed} FAILED')

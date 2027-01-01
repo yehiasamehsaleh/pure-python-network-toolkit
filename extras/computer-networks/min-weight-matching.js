@@ -87,7 +87,7 @@ function selftest() {
     const rec = (used, w) => { if (used === (1 << n) - 1) { best = Math.min(best, w); return; } let i = -1; for (let b = 0; b < n; b++) if (!(used & (1 << b))) { i = b; break; } for (let j = i + 1; j < n; j++) if (!(used & (1 << j))) rec(used | (1 << i) | (1 << j), w + cost[i][j]); };
     rec(0, 0); return best;
   };
-  const rng = (x => () => (x = (x * 1103515245 + 12345) & 0x7fffffff))(21);
+  const rng = (x => () => (x = (x * 48271) % 0x7fffffff))(21);
   let allOk = true;
   for (let t = 0; t < 120; t++) {
     const n = (rng() % 2) ? 6 : 8;

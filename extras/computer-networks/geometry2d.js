@@ -192,7 +192,7 @@ function selftest() {
   near('closest pair distance', cp.d, Math.sqrt(2));
 
   // differential: closest pair vs O(n^2) brute, 200 integer point sets (n up to 40)
-  const rng = (seed => () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff))(2024);
+  const rng = (seed => () => (seed = (seed * 48271) % 0x7fffffff))(2024);
   let cpOk = true, hullOk = true;
   for (let trial = 0; trial < 200 && cpOk && hullOk; trial++) {
     const n = 2 + rng() % 39;

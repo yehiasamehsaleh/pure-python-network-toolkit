@@ -25,9 +25,9 @@ const fs = require('fs');
 const crypto = require('crypto');
 
 // ---- SCSI opcodes we carve ----
-const SCSI = { 0x28: 'READ10', 0x2A: 'WRITE10', 0x08: 'READ6', 0x0A: 'WRITE6' };
-const READ_OPS = new Set([0x28, 0x08]);
-const WRITE_OPS = new Set([0x2A, 0x0A]);
+const SCSI = { 0x88: 'READ16', 0x8A: 'WRITE16', 0xA8: 'READ12', 0xAA: 'WRITE12', 0x28: 'READ10', 0x2A: 'WRITE10', 0x08: 'READ6', 0x0A: 'WRITE6' };
+const READ_OPS = new Set([0x28, 0x08, 0x88, 0xA8]);
+const WRITE_OPS = new Set([0x2A, 0x0A, 0x8A, 0xAA]);
 
 function isSig(buf, s) {
   return buf.length >= 4 && buf[0] === s.charCodeAt(0) && buf[1] === s.charCodeAt(1) &&
@@ -54,15 +54,16 @@ function parsePcap(buf) {
   while (off + 16 <= buf.length) {
     const inclLen = u32(off + 8);
     const pktStart = off + 16;
-    if (inclLen === 0 || pktStart + inclLen > buf.length) break;
+    if (pktStart + inclLen > buf.length) break;
     if (inclLen >= urbHeaderSize) {
       const type = buf[pktStart + 8];      // 'S'=0x53 submit, 'C'=0x43 complete
       const xferType = buf[pktStart + 9];  // 3 = bulk
       const epnum = buf[pktStart + 10];    // bit7 = IN
       const dataLen = le ? buf.readUInt32LE(pktStart + 36) : buf.readUInt32BE(pktStart + 36);
+      const urbLen = u32(pktStart + 32);   // bytes really transferred; the capture may hold fewer
       const avail = Math.max(0, Math.min(dataLen, inclLen - urbHeaderSize));
       const data = buf.subarray(pktStart + urbHeaderSize, pktStart + urbHeaderSize + avail);
-      records.push({ type, xferType, epnum, dirIn: (epnum & 0x80) !== 0, data });
+      records.push({ type, xferType, epnum, dirIn: (epnum & 0x80) !== 0, data, missing: Math.max(dataLen, urbLen) - avail });
     }
     off = pktStart + inclLen;
   }
@@ -78,6 +79,7 @@ function carve(records, opts) {
   let cbwCount = 0;
   const placed = [];       // {lba, buf, bs}
   let pending = null;
+  let missing = 0;
 
   const finalize = () => {
     if (pending && pending.chunks.length) {
@@ -106,6 +108,12 @@ function carve(records, opts) {
       if (op === 0x28 || op === 0x2A) {                  // READ(10)/WRITE(10): SCSI CDB is big-endian
         lba = d.readUInt32BE(17);                        // CDB[2..5]
         blocks = d.readUInt16BE(22);                     // CDB[7..8]
+      } else if (op === 0xA8 || op === 0xAA) {           // READ(12)/WRITE(12)
+        lba = d.readUInt32BE(17);
+        blocks = d.readUInt32BE(21);
+      } else if (op === 0x88 || op === 0x8A) {           // READ(16)/WRITE(16)
+        lba = Number(d.readBigUInt64BE(17));
+        blocks = d.readUInt32BE(25);
       } else {                                           // READ(6)/WRITE(6): 21-bit LBA, 8-bit length
         lba = ((d[16] & 0x1f) << 16) | (d[17] << 8) | d[18];
         blocks = d[19] === 0 ? 256 : d[19];
@@ -116,12 +124,15 @@ function carve(records, opts) {
       continue;
     }
 
-    if (d.length >= 13 && isSig(d, 'USBS')) { finalize(); continue; }  // CSW ends the command
+    if (d.length === 13 && isSig(d, 'USBS')) { finalize(); continue; }  // CSW ends the command
 
     if (pending && pending.remaining > 0 && d.length > 0) {
       const take = Math.min(d.length, pending.remaining);
       pending.chunks.push(d.subarray(0, take));
       pending.remaining -= take;
+      // Bytes the capture did not keep are filled with zeros, so that what follows stays at its place
+      const gap = Math.min(r.missing > 0 ? r.missing : 0, pending.remaining);
+      if (gap) { pending.chunks.push(Buffer.alloc(gap)); pending.remaining -= gap; missing += gap; }
       if (pending.remaining === 0) finalize();
     }
   }
@@ -143,7 +154,7 @@ function carve(records, opts) {
   const image = Buffer.alloc(maxEnd);
   for (const p of placed) p.buf.copy(image, (p.lba - minLba) * p.bs); // later writes overlay
 
-  return { cbwCount, ops, baseLba: minLba, blocks: placed.map((p) => ({ lba: p.lba, len: p.buf.length })), image };
+  return { missing, cbwCount, ops, baseLba: minLba, blocks: placed.map((p) => ({ lba: p.lba, len: p.buf.length })), image };
 }
 
 function fileType(img) {
@@ -223,6 +234,8 @@ function runDecode(cfg) {
     return 2;
   }
 
+  const warnings = res.missing ? [`${res.missing} bytes are missing in the capture (cut-off packets) and are zeros in the image`] : [];
+  for (const w of warnings) process.stderr.write('WARNING: ' + w + '\n');
   const ft = fileType(res.image);
   let sha = null;
   if (cfg.out) {
@@ -233,7 +246,7 @@ function runDecode(cfg) {
   if (cfg.json) {
     process.stdout.write(JSON.stringify({
       cbw_count: res.cbwCount, ops: res.ops, base_lba: res.baseLba, blocks: res.blocks,
-      image_size: res.image.length, sha256: sha, file_type: ft,
+      image_size: res.image.length, sha256: sha, file_type: ft, warnings,
     }) + '\n');
   } else {
     process.stdout.write('CBWs: ' + res.cbwCount + '  ops: ' + JSON.stringify(res.ops) + '\n');
@@ -431,6 +444,19 @@ function runSelftest() {
     ];
     const res = carve(parsePcap(mkPcap(recs)).records, {});
     check('multi-chunk: split data phase accumulates to one 512-byte block', res.image.length === 512 && res.image[0] === 0x89);
+  }
+
+  // 16- and 12-byte commands, a sector that starts like a status block, a cut-off packet
+  {
+    const cb = (cdb, len) => { const b = Buffer.alloc(31); b.write('USBC', 'latin1'); b.writeUInt32LE(len, 8); b[12] = 0x80; b[14] = cdb.length / 2; Buffer.from(cdb, 'hex').copy(b, 15); return { type: 0x53, xferType: 3, dirIn: false, data: b, missing: 0 }; };
+    const inp = (data, lost) => ({ type: 0x43, xferType: 3, dirIn: true, data, missing: lost || 0 });
+    const sec = Buffer.alloc(1024, 7); sec.write('USBS', 512, 'latin1');
+    for (const [name, cdb] of [['READ(16)', '8800' + '0000000000000064' + '00000002' + '0000'], ['READ(12)', 'a800' + '00000064' + '00000002' + '0000'], ['READ(10)', '2800' + '00000064' + '00' + '0002' + '00']]) {
+      const got = carve([cb(cdb, 1024), inp(sec.subarray(0, 512)), inp(sec.subarray(512))], {});
+      check(name + ' at LBA 100', got.baseLba === 100 && got.image.equals(sec));
+    }
+    const cut = carve([cb('280000000064000002' + '00', 1024), inp(sec.subarray(0, 100), 412), inp(sec.subarray(512))], {});
+    check('cut-off packet: the next sector stays at its place', cut.missing === 412 && cut.image.subarray(512).equals(sec.subarray(512)));
   }
 
   if (fail === 0) { process.stdout.write('SELFTEST OK\n'); return 0; }

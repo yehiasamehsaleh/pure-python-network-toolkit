@@ -68,8 +68,8 @@ function windowFeatures(deltas) {
     length: deltas.length,
     standard_deviation: round(Math.sqrt(v)),
     variance: round(v),
-    maximum: round(Math.max(...deltas)),
-    minimum: round(Math.min(...deltas)),
+    maximum: round(deltas.reduce((x, y) => Math.max(x, y))), // not Math.max(...deltas): too many arguments for long captures
+    minimum: round(deltas.reduce((x, y) => Math.min(x, y))),
   };
 }
 function round(x) { return Math.round(x * 1e6) / 1e6; }
@@ -104,9 +104,12 @@ function fisherRatio(xa, xb) {
 }
 
 function readSeries(path) {
-  return fs.readFileSync(path, 'utf8').trim().split(/\r?\n/).filter(l => l.trim() !== '')
-    .map(l => { const p = l.split(','); return parseFloat(p[p.length - 1]); })
-    .filter(x => !Number.isNaN(x));
+  const all = fs.readFileSync(path, 'utf8').trim().split(/\r?\n/).filter(l => l.trim() !== '')
+    .map(l => { const p = l.split(','); return parseFloat(p[p.length - 1]); });
+  const good = all.filter(x => !Number.isNaN(x));
+  if (good.length < all.length) console.error(`${path}: ${all.length - good.length} line(s) are no numbers and were left out`);
+  if (!good.length) throw new Error(path + ': no numbers in the file');
+  return good;
 }
 
 function selftest() {
@@ -154,6 +157,10 @@ function selftest() {
   const expected = ['sum_values', 'median', 'mean', 'length', 'standard_deviation', 'variance', 'maximum', 'minimum'];
   console.assert(expected.every(c => cols.includes(c)), 'feature columns match intermittent-traces CSV, got ' + cols);
   console.log('  [6] feature columns match intermittent-traces schema: PASS'); n++;
+
+  const many = windowFeatures(Array.from({ length: 300000 }, (_, i) => i % 7));
+  console.assert(many.maximum === 6 && many.minimum === 0 && many.length === 300000, 'long capture');
+  console.log('  [7] 300000 packets in one window: PASS'); n++;
 
   console.log(`\nSELFTEST OK (${n} checks passed)`);
 }

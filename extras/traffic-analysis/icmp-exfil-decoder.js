@@ -18,21 +18,25 @@ function parsePcap(buf) {
   if (buf.length < 24) throw new Error('File too small for pcap header');
   const magic = buf.readUInt32LE(0);
   let be = false;
+  let nano = false; // fraction of the time stamp in nanoseconds
   if (magic === PCAP_MAGIC_LE) be = false;
   else if (magic === PCAP_MAGIC_BE) be = true;
-  else throw new Error('Not a pcap file (bad magic)');
+  else if (magic === 0xa1b23c4d) nano = true;
+  else if (magic === 0x4d3cb2a1) be = nano = true;
+  else throw new Error('Not a pcap file (bad magic); save a pcapng file as pcap first');
 
   const r32 = be ? (o) => buf.readUInt32BE(o) : (o) => buf.readUInt32LE(o);
   const r16 = be ? (o) => buf.readUInt16BE(o) : (o) => buf.readUInt16LE(o);
   const linkType = r32(20);
-  // Only support Ethernet (1) and Linux cooked (113)
-  const ethOffset = linkType === 113 ? 16 : 14;
+  // Bytes before the IP header: Ethernet (1), Linux cooked (113, 276), raw IP (101, 12, 14, 228), loopback (0, 108)
+  const ethOffset = { 1: 14, 113: 16, 276: 20, 101: 0, 12: 0, 14: 0, 228: 0, 0: 4, 108: 4 }[linkType];
+  if (ethOffset === undefined) throw new Error('link type ' + linkType + ' is not supported');
 
   const packets = [];
   let pos = 24;
   while (pos + 16 <= buf.length) {
     const tsSec = r32(pos);
-    const tsUsec = r32(pos + 4);
+    const tsUsec = nano ? r32(pos + 4) / 1000 : r32(pos + 4);
     const inclLen = r32(pos + 8);
     const origLen = r32(pos + 12);
     pos += 16;
@@ -45,12 +49,15 @@ function parsePcap(buf) {
 }
 
 function parseICMP(pkt) {
-  const { data, ethOffset, tsSec, tsUsec } = pkt;
+  const { data, tsSec, tsUsec } = pkt;
+  let { ethOffset } = pkt;
   if (data.length < ethOffset + 20) return null;
 
   // Check EtherType (for Ethernet frames)
   if (ethOffset === 14) {
-    const etherType = data.readUInt16BE(12);
+    // VLAN tags come before the type
+    while ([0x8100, 0x88a8, 0x9100].includes(data.readUInt16BE(ethOffset - 2)) && data.length >= ethOffset + 24) ethOffset += 4;
+    const etherType = data.readUInt16BE(ethOffset - 2);
     if (etherType !== ETHERTYPE_IPV4) return null;
   }
 
@@ -117,7 +124,7 @@ function detectEncoding(buf) {
     try {
       const decoded = Buffer.from(hexClean, 'hex');
       return { encoding: 'hex', decoded, raw: str };
-    } catch (e) { /* fall through */ }
+    } catch (e) { /* silent-ok: not this format, the next one is tried */ }
   }
 
   // Try base64 (must have padding or length divisible by 4 for a confident match)
@@ -127,7 +134,7 @@ function detectEncoding(buf) {
     try {
       const decoded = Buffer.from(b64Clean, 'base64');
       if (decoded.length > 0) return { encoding: 'base64', decoded, raw: str };
-    } catch (e) { /* fall through */ }
+    } catch (e) { /* silent-ok: not this format, the next one is tried */ }
   }
 
   // Try base32
@@ -137,7 +144,7 @@ function detectEncoding(buf) {
     try {
       const decoded = decodeBase32(b32Clean);
       if (decoded.length > 0) return { encoding: 'base32', decoded, raw: str };
-    } catch (e) { /* fall through */ }
+    } catch (e) { /* silent-ok: not this format, the next one is tried */ }
   }
 
   return { encoding: 'ascii', decoded: buf, raw: str };
@@ -161,8 +168,25 @@ function decodeBase32(input) {
   return Buffer.from(bytes);
 }
 
+/**
+ * Is this an ordinary ping? ping sends the same filling again and again: the alphabet on Windows, counting bytes on
+ * Linux, macOS and BSD. Only the first 16 bytes may hold the time. A tunnel sends new bytes each time.
+ */
+function ordinaryPing(icmpPackets) {
+  const echo = icmpPackets.filter(p => p.icmpType === 0 || p.icmpType === 8);
+  if (!echo.length || echo.length !== icmpPackets.length) return false;
+  return echo.every((p) => {
+    const d = p.payload || Buffer.alloc(0);
+    if (!d.length) return true;
+    if (d.every((c, i) => c === 0x61 + (i % 23))) return true;
+    const from = Math.min(16, d.length);
+    return d.length >= 24 && [0, 8].some((shift) => d.subarray(from).every((c, i) => c === ((from + i + shift) & 255)));
+  });
+}
+
 function detectTunnelTool(icmpPackets) {
   const signatures = [];
+  if (ordinaryPing(icmpPackets)) return signatures;
   // icmpsh: uses echo request/reply, usually large payloads, single ID
   const ids = new Set(icmpPackets.map(p => p.icmpId));
   if (ids.size <= 2 && icmpPackets.length > 10) {
@@ -323,6 +347,15 @@ function runSelftest() {
   const sigs = detectTunnelTool(icmpPkts3);
   assert(sigs.length > 0, 'detectTunnelTool: detects suspicious patterns');
 
+  {
+    const echo = (make) => Array.from({ length: 12 }, (_, i) => { const payload = make(i); return { icmpType: 8, icmpId: 7, icmpSeq: i, payload, payloadSize: payload.length }; });
+    const windows = echo(() => Buffer.from('abcdefghijklmnopqrstuvwabcdefghi'));
+    const linux = echo((i) => Buffer.from(Array.from({ length: 56 }, (_, k) => (k < 16 ? (i * 37 + k) & 255 : k))));
+    const bsd = echo((i) => Buffer.from(Array.from({ length: 56 }, (_, k) => (k < 8 ? (i * 37 + k) & 255 : k))));
+    const tunnel = echo((i) => Buffer.from(Array.from({ length: 56 }, (_, k) => (i * 31 + k * 7) & 255)));
+    assert([windows, linux, bsd].every((p) => !detectTunnelTool(p).length) && detectTunnelTool(tunnel).length > 0, 'an ordinary ping is no tunnel');
+  }
+
   // Test 15: Timing analysis
   const timing = analyzeTimings(icmpPkts3);
   assert(typeof timing.avgInterval === 'number', 'analyzeTimings: returns average interval');
@@ -350,6 +383,19 @@ function runSelftest() {
   // Test 17: Empty payload handling
   const emptyEnt = shannonEntropy(Buffer.alloc(0));
   assert(emptyEnt === 0, 'Shannon entropy: 0 for empty buffer');
+
+  // The same packet in other capture forms
+  {
+    const ip = Buffer.from('4500001f000000004001000001020304050607080800000000070001414243', 'hex'); ip[3] = ip.length;
+    const cap = (magic, link, pkt) => { const h = Buffer.alloc(40); h.writeUInt32LE(magic, 0); h.writeUInt32LE(link, 20); h.writeUInt32LE(pkt.length, 32); h.writeUInt32LE(pkt.length, 36); return Buffer.concat([h, pkt]); };
+    const eth = (hex) => Buffer.concat([Buffer.alloc(12), Buffer.from(hex, 'hex'), ip]);
+    for (const [name, file] of [['nanosecond', cap(0xa1b23c4d, 1, eth('0800'))], ['VLAN', cap(0xa1b2c3d4, 1, eth('810000050800'))], ['raw IP', cap(0xa1b2c3d4, 101, ip)]]) {
+      const got = parsePcap(file).map(parseICMP);
+      assert(got[0] && got[0].payload.toString() === 'ABC', 'capture form ' + name);
+    }
+    let refused = false; try { parsePcap(cap(0xa1b2c3d4, 105, ip)); } catch (e) { refused = true; }
+    assert(refused, 'unknown link type is an error');
+  }
 
   console.log(`\n${pass} passed, ${fail} failed out of ${pass + fail}`);
   if (fail > 0) process.exit(1);
@@ -455,7 +501,7 @@ function main() {
       result.decodedHex = encodingInfo.decoded.toString('hex');
     }
     if (showEntropy) {
-      result.entropy = { value: entropyVal, suspicious: entropyVal > 3.5 };
+      result.entropy = { value: entropyVal, suspicious: entropyVal > 3.5 && !ordinaryPing(icmpPackets) };
     }
     if (showTiming) {
       result.timing = { avgInterval: timingInfo.avgInterval, stdDev: timingInfo.stdDev };
@@ -503,7 +549,7 @@ function main() {
     if (showEntropy) {
       console.log('--- Entropy Analysis ---');
       console.log(`Shannon entropy: ${entropyVal.toFixed(4)} bits/byte`);
-      console.log(`Assessment: ${entropyVal > 6.0 ? 'HIGH - likely encrypted/compressed' :
+      console.log(`Assessment: ${ordinaryPing(icmpPackets) ? 'ordinary ping: the usual filling, nothing hidden in it' : entropyVal > 6.0 ? 'HIGH - likely encrypted/compressed' :
         entropyVal > 3.5 ? 'MEDIUM - likely encoded data (base64/hex)' :
         'LOW - likely plaintext'}`);
       console.log();

@@ -97,7 +97,9 @@ function decide(routes) {
   // 5. lowest IGP cost to next-hop (hot potato)
   step('lowest IGP cost (hot potato)', r => num(r.igpCost, BIG), (a, b) => a - b);
   // 6. lowest router-id / peer IP (deterministic tiebreak)
-  step('lowest router-id (tiebreak)', r => String(r.routerId == null ? r.id : r.routerId), (a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  // router-ids are 32-bit numbers: as text 10.0.0.1 would come before 9.0.0.1
+  const rid = (x) => { const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(x); return m ? m.slice(1).reduce((s, o) => s * 256 + Number(o), 0) : /^\d+$/.test(x) ? Number(x) : x; };
+  step('lowest router-id (tiebreak)', r => rid(String(r.routerId == null ? r.id : r.routerId)), (a, b) => { if (typeof a !== typeof b) { a = String(a); b = String(b); } return a < b ? -1 : a > b ? 1 : 0; });
   return { best: cand[0], trace };
 }
 
@@ -165,6 +167,7 @@ function selftest() {
   ]);
   ok('decision: lowest router-id tiebreak', d5.best.id === 'lo');
 
+  { const r = (id, routerId) => ({ id, routerId, asPath: [1], neighborAs: 1, ebgp: true }); ok('router-ids compare as numbers', decide([r('a', '10.0.0.1'), r('b', '9.0.0.1')]).best.id === 'b'); }
   console.log(pass + '/' + (pass + fail) + ' checks passed');
   if (fail) { console.log('SELFTEST FAILED'); process.exit(1); }
   console.log('SELFTEST OK');

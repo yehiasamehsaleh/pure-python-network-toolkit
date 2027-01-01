@@ -58,7 +58,7 @@ function parseTable(text) {
   const lines = text.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => l.trim() !== '');
   if (lines.length === 0) return [];
   const split = (l) => (l.includes('\t') ? l.split('\t') : l.trim().split(/\s+/));
-  const header = split(lines[0]).map((h) => h.trim());
+  const header = split(lines[0]).map((h) => (h.trim() === 'frame.time_epoch' ? 'time' : h.trim())); // tshark's own name
   const rows = [];
   for (let i = 1; i < lines.length; i++) {
     const cells = split(lines[i]);
@@ -107,9 +107,8 @@ function analyze(rows, opts = {}) {
     }
     if (isGratuitous) {
       const t = num(r.time) || 0;
-      const bucket = Math.floor(t / o.window);
-      const key = `${mac}|${bucket}`;
-      gratByMacWindow.set(key, (gratByMacWindow.get(key) || 0) + 1);
+      if (!gratByMacWindow.has(mac)) gratByMacWindow.set(mac, []);
+      gratByMacWindow.get(mac).push(t);
     }
   }
 
@@ -161,10 +160,11 @@ function analyze(rows, opts = {}) {
 
   // RULE 3: gratuitous-ARP flood from one MAC in a window.
   let worstGrat = null;
-  for (const [key, count] of gratByMacWindow) {
-    if (count > o.gratFlood && (!worstGrat || count > worstGrat.count)) {
-      worstGrat = { mac: key.split('|')[0], count };
-    }
+  for (const [mac, times] of gratByMacWindow) { // the fullest window of that length, wherever it begins
+    times.sort((a, b) => a - b);
+    let count = 0;
+    for (let i = 0, from = 0; i < times.length; i++) { while (times[i] - times[from] >= o.window) from++; count = Math.max(count, i - from + 1); }
+    if (count > o.gratFlood && (!worstGrat || count > worstGrat.count)) worstGrat = { mac, count };
   }
   if (worstGrat) {
     findings.push({
@@ -321,6 +321,8 @@ function selftest() {
     'suppress-handover: a persistent re-announcing takeover (5x) still fires high');
 
   if (fails) { console.log(`\nSELFTEST FAILED (${fails})`); return 1; }
+  const announce = (step) => parseTable('frame.time_epoch\tarp.opcode\tarp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.proto_ipv4\n' + Array.from({ length: 24 }, (_, i) => `${3.2 + i * step}\t2\taa\t10.0.0.1\t10.0.0.1`).join('\n'));
+  if (analyze(announce(4)).length !== 0 || analyze(announce(0.15)).map((f) => f.rule).join() !== 'gratuitous-arp-flood') { console.error('SELFTEST FAILED: time column of tshark, burst across a window border'); return 1; }
   console.log('\nSELFTEST OK (clean->silent, poisoned->flagged across all 4 rules + turn-taking discriminator, both classes)');
   return 0;
 }

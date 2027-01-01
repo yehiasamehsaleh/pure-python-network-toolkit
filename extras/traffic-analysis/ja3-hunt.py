@@ -26,6 +26,9 @@ import json
 SEV = {"INFO": 0, "LOW": 1, "MED": 2, "HIGH": 3}
 
 
+UNREAD = []  # one entry (the file) per line that could not be read
+
+
 def parse_zeek(path):
     """Yield dict records from a Zeek ssl.log (JSON-lines or TSV). Minimal, stdlib-only."""
     recs = []
@@ -41,7 +44,7 @@ def parse_zeek(path):
             try:
                 recs.append(json.loads(s))
             except json.JSONDecodeError:
-                pass
+                UNREAD.append(path)
             continue
         if s.startswith("#"):  # TSV header directives
             if s.startswith("#fields"):
@@ -64,7 +67,9 @@ def parse_zeek(path):
 def load(path):
     if os.path.isdir(path):
         out = []
-        for root, _d, files in os.walk(path):
+        def failed(e):
+            print("NOT READ: %s" % e, file=sys.stderr)
+        for root, _d, files in os.walk(path, onerror=failed):
             for fn in files:
                 if fn.lower().endswith((".log", ".json", ".ndjson")):
                     out += load(os.path.join(root, fn))
@@ -231,6 +236,17 @@ def selftest():
     mixed = analyze([r("dddddddddddddddddddddddddddddddd", "9.9.9.9")], blocklist=bl, rare=0, fanout=99)
     ck("blocklist hit survives --min HIGH", any(SEV[x["severity"]] >= SEV["HIGH"] for x in mixed))
 
+    # a log without ja3 values, or with a broken line, must not read as clean
+    import subprocess
+    for name, text, code, word in (("log without ja3", '{"id.resp_h": "2.2.2.2"}\n', 2, "NOT ANALYZED"),
+                                   ("broken line", '{"ja3": "%s", "id.resp_h": "2.2.2.2"}\n{"ja3": x\n' % ("c" * 32), 1, "broken JSON")):
+        t = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False)
+        t.write(text)
+        t.close()
+        p = subprocess.run([sys.executable, os.path.abspath(__file__), t.name], capture_output=True, text=True)
+        os.unlink(t.name)
+        ck(name, p.returncode == code and word in p.stderr)
+
     print("SELFTEST OK" if f == 0 else "SELFTEST FAILED (%d)" % f)
     sys.exit(1 if f else 0)
 
@@ -257,6 +273,8 @@ def main():
             min_sev = a[i + 1]; i += 2; continue
         if x == "--json":
             as_json = True; i += 1; continue
+        if x.startswith("--"):
+            print("unknown option %s" % x, file=sys.stderr); sys.exit(2)
         paths.append(x); i += 1
     if not paths:
         print("no ssl.log path given"); sys.exit(2)
@@ -265,11 +283,19 @@ def main():
         try:
             recs += load(p)
         except (OSError, ValueError) as e:
-            print("cannot read %s: %s" % (p, e))
+            print("NOT ANALYZED: cannot read %s: %s" % (p, e), file=sys.stderr)
+    if UNREAD:
+        print("%d line(s) are broken JSON and were left out, first in %s" % (len(UNREAD), UNREAD[0]), file=sys.stderr)
+    with_ja3 = sum(1 for r in recs if _g(r, "ja3"))
+    if recs and not with_ja3:
+        print("NOT ANALYZED: no record has a ja3 value (Zeek writes it only with the ja3 package)", file=sys.stderr)
+        sys.exit(2)
     if not as_json:
         print("loaded %d ssl.log record(s)" % len(recs))
     n = report(analyze(recs, blocklist, rare, fanout), min_sev, as_json)
-    sys.exit(1 if n else 0)
+    if not recs:
+        print("NOT ANALYZED: no records in the input", file=sys.stderr)
+    sys.exit(1 if n else 0 if recs else 2)
 
 
 if __name__ == "__main__":

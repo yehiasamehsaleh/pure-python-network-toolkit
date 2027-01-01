@@ -34,7 +34,8 @@
 
 // Qakbot (Qbot) URI IOCs, verbatim from the course + confirmed in the 2020-01-29 Qbot pcap.
 const IOC_URI = [
-  { family: 'Qakbot', stage: 'initial-access (.zip)', re: /\/[^\/?#]*?\d+\.zip(\?|$)/i },
+  // a name of digits only, as 9312.zip: a lead. report2024.zip and v1.2.zip are ordinary names.
+  { family: 'Qakbot', stage: 'initial-access (.zip)', re: /\/\d+\.zip(\?|$)/i, severity: 'medium' },
   { family: 'Qakbot', stage: 'executable (4{4,6}.png)', re: /\/[^\/?#]*?4{4,6}\.png(\?|$)/i },
 ];
 const EXE_CTYPE = /application\/(octet-stream|x-msdownload|x-dosexec|x-msdos-program|vnd\.microsoft\.portable-executable)/i;
@@ -61,6 +62,7 @@ function parseTable(text) {
   if (!lines.length) return [];
   const split = (l) => (l.indexOf('\t') !== -1 ? l.split('\t') : l.trim().split(/\s+/));
   const header = split(lines[0]).map((h) => { const k = h.trim().toLowerCase(); return HEADER_ALIAS[k] || k; });
+  if (!header.some((h) => ['host', 'method', 'uri', 'ua', 'ctype', 'clen', 'magic'].includes(h))) throw new Error('no known column in the header line: ' + lines[0].slice(0, 100));
   return lines.slice(1).map((l) => {
     const c = split(l); const r = {};
     header.forEach((h, j) => { r[h] = (c[j] !== undefined ? c[j] : '').trim(); });
@@ -103,7 +105,7 @@ function detect(rows, opts) {
     // (3) malware IOC URI
     for (const ioc of IOC_URI) {
       if (uri && ioc.re.test(uri)) {
-        findings.push({ rule: 'malware-ioc-uri', severity: 'high', src: r.src || null, host: host || null,
+        findings.push({ rule: 'malware-ioc-uri', severity: ioc.severity || 'high', src: r.src || null, host: host || null,
           evidence: `${ioc.family} ${ioc.stage} URI: ${uri}` });
       }
     }
@@ -176,6 +178,7 @@ function selftest() {
   ck('A2: MZ-magic (image/png body) is HIGH severity', dr.some((f) => f.rule === 'mz-pe-download' && f.severity === 'high'));
   ck('A3: post-without-get lead for bhatner.com (medium)', dr.some((f) => f.rule === 'post-without-get' && f.host === 'bhatner.com' && f.severity === 'medium'));
   ck('A4: Qakbot .zip IOC flagged', dr.some((f) => f.rule === 'malware-ioc-uri' && /\.zip/i.test(f.evidence)));
+  ck('A4b: only a name of digits', IOC_URI[0].re.test('/a/9312.zip') && !IOC_URI[0].re.test('/a/report2024.zip') && IOC_URI[0].severity === 'medium');
   ck('A5: Qakbot 444444.png IOC flagged', dr.some((f) => f.rule === 'malware-ioc-uri' && /444444\.png/i.test(f.evidence)));
   ck('A6: curl-fetches-.dat flagged', dr.some((f) => f.rule === 'binary-download-ua'));
 
@@ -209,6 +212,9 @@ function selftest() {
   // F2: analytics beacons are legitimately POST-only - must not be a post-without-get FP
   ck('D2: google-analytics POST-only not flagged', !detect(parseTable('ip.src\thttp.host\thttp.request.method\thttp.request.uri\n10.0.0.5\twww.google-analytics.com\tPOST\t/g/collect?v=2'), {}).some((f) => f.rule === 'post-without-get'));
 
+  let refused = false; try { parseTable('foo\tbar\n1\t2'); } catch (e) { refused = true; }
+  ck('unknown columns are an error', refused);
+
   console.log(fails ? `SELFTEST FAILED (${fails})` : 'SELFTEST OK');
   process.exit(fails ? 1 : 0);
 }
@@ -226,7 +232,9 @@ const opts = {
 let text = '';
 try { const f = argv.find((a) => !a.startsWith('--') && a !== opt('--min-exe') && a !== opt('--whitelist') && a !== opt('--benign-post-hosts')); text = (f && f !== '-') ? require('fs').readFileSync(f, 'utf8') : require('fs').readFileSync(0, 'utf8'); }
 catch (e) { console.log(usage()); process.exit(2); }
-const res = detect(parseTable(text), opts);
+let rows;
+try { rows = parseTable(text); } catch (e) { console.error('NOT ANALYZED: ' + e.message); process.exit(2); }
+const res = detect(rows, opts);
 if (json) { console.log(JSON.stringify(res, null, 2)); process.exit(res.length ? 1 : 0); }
 if (!res.length) { console.log('no HTTP C2/malware indicators found.'); process.exit(0); }
 for (const f of res) console.log(`[${f.severity.toUpperCase()}] ${f.rule}  src=${f.src || '?'} host=${f.host || '?'}\n    ${f.evidence}`);

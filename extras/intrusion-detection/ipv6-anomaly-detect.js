@@ -12,6 +12,8 @@
  *   ip.proto udp.dstport ip.dst        (the last three carry the IPv4-side tunneling indicators)
  *   eh_count = number of IPv6 extension headers; frag_nh = Next Header of a fragment; target/lladdr = NDP
  *   Neighbor target address + advertised link-layer address; icmpv6.type 134=RA 135=NS 136=NA.
+ *   tshark's own names are understood too: ipv6.tclass, ipv6.fraghdr.ident / .offset / .nxt,
+ *   icmpv6.nd.na.target_address, icmpv6.opt.linkaddr.
  *
  * Usage:
  *   node ipv6-anomaly-detect.js <capture.tsv>|-  [--json] [--allow-router fe80::1]
@@ -19,14 +21,25 @@
  */
 'use strict';
 
+// The names tshark itself prints with -E header=y
+const ALIAS = {
+  'frame.number': 'frame',
+  'ipv6.tclass': 'tclass',
+  'ipv6.flow': 'flow',
+  'ipv6.fraghdr.ident': 'frag_id',
+  'ipv6.fraghdr.offset': 'frag_off',
+  'ipv6.fraghdr.nxt': 'frag_nh',
+  'icmpv6.nd.na.target_address': 'target',
+  'icmpv6.opt.linkaddr': 'lladdr',
+};
 function parseTable(text) {
   const lines = text.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));
   if (!lines.length) return [];
   const split = (l) => (l.indexOf('\t') !== -1 ? l.split('\t') : l.trim().split(/\s+/));
-  const header = split(lines[0]).map((h) => h.trim().toLowerCase());
-  return lines.slice(1).map((l) => { const c = split(l); const r = {}; header.forEach((h, j) => { r[h] = (c[j] || '').trim(); }); return r; });
+  const header = split(lines[0]).map((h) => { const n = h.trim().toLowerCase(); return ALIAS[n] || n; });
+  return lines.slice(1).map((l) => { const c = split(l); const r = {}; header.forEach((h, j) => { if (!r[h]) r[h] = (c[j] || '').split(',')[0].trim(); }); return r; });
 }
-const num = (v) => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : null; };
+const num = (v) => { const n = /^0x/i.test(v) ? parseInt(v, 16) : parseInt(v, 10); return Number.isFinite(n) ? n : null; };
 
 function detect(rows, opts) {
   const allowRouter = (opts && opts.allowRouter) || null;
@@ -123,6 +136,7 @@ function selftest() {
   // (g) tunnel/RA findings deduped (3 proto-41 frames -> 1 finding)
   ck('g: 3 proto-41 frames -> one tunnel finding', detect(parseTable('ip.proto\n41\n41\n41'), {}).filter((f) => f.rule === 'ipv6-tunnel-proto41').length === 1);
 
+  ck('h: the names tshark prints, hexadecimal traffic class', detect(parseTable('ipv6.tclass\ticmpv6.type\ticmpv6.nd.na.target_address\ticmpv6.opt.linkaddr\n0x000000b8\t136\tfe80::9\taa\n0x00000000\t136\tfe80::9\tbb'), {}).map((f) => f.rule).sort().join() === 'ipv6-covert-channel,ipv6-ndp-spoof');
   console.log(fails ? `SELFTEST FAILED (${fails})` : 'SELFTEST OK');
   process.exit(fails ? 1 : 0);
 }

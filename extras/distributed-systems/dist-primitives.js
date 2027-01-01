@@ -78,7 +78,7 @@ function buildEvents(procs) {
 }
 
 function lamportClocks(procs) {
-  const { events, prereqs } = buildEvents(procs);
+  const { events, prereqs, byMsgSend } = buildEvents(procs);
   const done = new Set();
   let progress = true;
   while (done.size < events.length && progress) {
@@ -89,7 +89,7 @@ function lamportClocks(procs) {
       if (!deps.every((d) => done.has(d.id))) continue;
       const prevSameProc = events.find((x) => x.proc === ev.proc && x.ei === ev.ei - 1);
       let L = prevSameProc ? prevSameProc.L : 0;
-      if (ev.kind === 'recv') { const s = deps.find((d) => d.kind === 'send'); L = Math.max(L, s.L); }
+      if (ev.kind === 'recv') { const s = byMsgSend.get(ev.msg); L = Math.max(L, s.L); }
       ev.L = L + 1;
       done.add(ev.id); progress = true;
     }
@@ -99,7 +99,7 @@ function lamportClocks(procs) {
 }
 
 function vectorClocks(procs) {
-  const { events, procIndex, prereqs } = buildEvents(procs);
+  const { events, procIndex, prereqs, byMsgSend } = buildEvents(procs);
   const n = procs.length;
   const done = new Set();
   const procV = new Map(procs.map((p) => [p.name, new Array(n).fill(0)]));
@@ -112,7 +112,7 @@ function vectorClocks(procs) {
       if (!deps.every((d) => done.has(d.id))) continue;
       const i = procIndex.get(ev.proc);
       const V = procV.get(ev.proc).slice();
-      if (ev.kind === 'recv') { const s = deps.find((d) => d.kind === 'send'); for (let k = 0; k < n; k++) V[k] = Math.max(V[k], s.V[k]); }
+      if (ev.kind === 'recv') { const s = byMsgSend.get(ev.msg); for (let k = 0; k < n; k++) V[k] = Math.max(V[k], s.V[k]); }
       V[i] += 1;                              // one tick for THIS event
       ev.V = V;
       procV.set(ev.proc, V.slice());
@@ -195,7 +195,7 @@ function quorumCheck(n, r, w, reachable) {
   return res;
 }
 function byzantine(n, f) {
-  return { n, f, tolerant: n >= 3 * f + 1, minNodesForF: 3 * f + 1, quorumSize: 2 * f + 1, maxFaultyTolerated: Math.floor((n - 1) / 3) };
+  return { n, f, tolerant: n >= 3 * f + 1, minNodesForF: 3 * f + 1, quorumSize: Math.ceil((n + f + 1) / 2), maxFaultyTolerated: Math.floor((n - 1) / 3) };
 }
 
 // ========================= CLI =========================
@@ -245,6 +245,10 @@ function selftest() {
   ok('Lamport P1:b=2 (send)', L['P1:b'] === 2);
   ok('Lamport P2:c=3 (recv max(0,2)+1)', L['P2:c'] === 3);
   ok('Lamport P2:d=4', L['P2:d'] === 4);
+  // a receive directly after a send of its own: the clock comes from the sender of that message
+  const mixed = parseLog('P1: a, b, c!m1 ; P2: d!m2, e?m1');
+  const at = (events) => events.find((e) => e.id === 'P2:e');
+  ok('receive after an own send', at(lamportClocks(mixed)).L === 4 && at(vectorClocks(mixed).events).V.join() === '3,2');
   ok('Lamport respects happens-before (a<c across message)', L['P1:a'] < L['P2:c']);
 
   const vec = vectorClocks(parseLog('P1: a, b!m1 ; P2: c?m1, d'));
@@ -294,6 +298,9 @@ function selftest() {
   // --- Byzantine: N=7 tolerates f=2 (7>=3*2+1); N=6 does not tolerate f=2 ---
   ok('N=7 tolerates f=2', byzantine(7, 2).tolerant === true);
   ok('N=6 does NOT tolerate f=2', byzantine(6, 2).tolerant === false);
+  let shared = true; // two quorums must share at least one honest node, and the honest nodes alone must be able to form one
+  for (let f = 0; f < 6; f++) for (let n = 3 * f + 1; n < 40; n++) { const q = byzantine(n, f).quorumSize; if (2 * q - n < f + 1 || q > n - f || 2 * (q - 1) - n >= f + 1) shared = false; }
+  ok('Byzantine quorum: smallest size with an honest common node, 2f+1 for 3f+1 nodes, 7 for N=10 f=2', shared && byzantine(7, 2).quorumSize === 5 && byzantine(10, 2).quorumSize === 7);
   ok('N=7 max faulty tolerated = 2', byzantine(7, 2).maxFaultyTolerated === 2);
   ok('N=4 tolerates f=1 (3f+1)', byzantine(4, 1).tolerant === true);
 

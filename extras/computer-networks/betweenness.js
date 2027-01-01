@@ -266,4 +266,14 @@ function main() {
   else if (cmd === 'edge') console.log(JSON.stringify(edgeBetweennessCentrality(edges, opts)));
   else console.log(HELP);
 }
+// an option this tool does not know must not be ignored: the result would look like the one asked for
+if (require.main === module) for (const a of process.argv.slice(2)) {
+  const name = (/^--([A-Za-z][\w-]*)/.exec(a) || [])[1];
+  if (!name || name === 'help' || name === 'selftest') continue;
+  const camel = name.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+  if (!new RegExp(`--${name}(?![\\w-])|['"\`]${name}['"\`]|\\.${camel}\\b`).test(require('fs').readFileSync(__filename, 'utf8'))) {
+    console.error(`unknown option --${name} (see --help)`);
+    process.exit(2);
+  }
+}
 if (require.main === module) main();

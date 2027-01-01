@@ -9,7 +9,8 @@
  * smb-enum-users). Complements lateral-movement-detect.py (which keys on admin-share access).
  *
  * INPUT: header TSV (any subset): src nt_status op auth
- *   src       source IP (ip.src)
+ *   src       IP of the client
+ *             or tshark's own ip.src and ip.dst: a status is then counted for the client, the receiver of the answer
  *   nt_status SMB NT status hex (smb.nt_status / smb2.nt_status), e.g. 0x00000000 or 0xC0000022
  *   op        operation name (SMB command or SAMR op: EnumDomains / QueryDisplayInfo / EnumDomainUsers / ...)
  *   auth      "anonymous" / "null" for a NULL session, else authed
@@ -27,12 +28,18 @@ const SAMR_ENUM = /enumdomains|querydisplayinfo|enumdomainusers|lookupnames|look
 
 function normStatus(s) { s = String(s).trim().toLowerCase(); if (!s) return null; if (!s.startsWith('0x')) s = '0x' + s; return '0x' + s.slice(2).padStart(8, '0'); }
 
+// The names tshark itself prints with -E header=y
+const ALIAS = {
+  'smb.nt_status': 'nt_status',
+  'smb2.nt_status': 'nt_status',
+  'ip.src': 'ip.src',
+};
 function parseTable(text) {
   const lines = text.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));
   if (!lines.length) return [];
   const split = (l) => (l.indexOf('\t') !== -1 ? l.split('\t') : l.trim().split(/\s+/));
-  const header = split(lines[0]).map((h) => h.trim().toLowerCase());
-  return lines.slice(1).map((l) => { const c = split(l); const r = {}; header.forEach((h, j) => { r[h] = (c[j] || '').trim(); }); return r; });
+  const header = split(lines[0]).map((h) => { const n = h.trim().toLowerCase(); return ALIAS[n] || n; });
+  return lines.slice(1).map((l) => { const c = split(l); const r = {}; header.forEach((h, j) => { if (!r[h]) r[h] = (c[j] || '').split(',')[0].trim(); }); return r; });
 }
 
 function detect(rows, opts) {
@@ -44,7 +51,8 @@ function detect(rows, opts) {
   const get = (src) => { if (!bySrc.has(src)) bySrc.set(src, { authFail: 0, anon: false, samrOps: new Set() }); return bySrc.get(src); };
 
   for (const r of rows) {
-    const src = r['src'] || '(unknown)';
+    // A status travels in the server's answer: with tshark columns the client is the destination of that packet.
+    const src = r['src'] || (r['nt_status'] ? r['ip.dst'] : r['ip.src']) || '(unknown)';
     const st = normStatus(r['nt_status']);
     if (st && st !== '0x00000000' && BAD_AUTH.has(st)) get(src).authFail++;
     if (/^(anonymous|null)$/i.test(r['auth'] || '')) get(src).anon = true;
@@ -92,6 +100,8 @@ function selftest() {
   // (3) status hex normalization (0xc0000022 == C0000022 == c0000022)
   ck('3: status normalization', normStatus('C0000022') === '0xc0000022' && normStatus('0xC0000022') === '0xc0000022');
 
+  const own = detect(parseTable('ip.src\tip.dst\tsmb2.nt_status\n' + 'srv\tclient\t0xc000006d\n'.repeat(9)));
+  ck('4: tshark columns: the failure belongs to the client', own.length === 1 && own[0].src === 'client', JSON.stringify(own));
   console.log(fails ? `SELFTEST FAILED (${fails})` : 'SELFTEST OK');
   process.exit(fails ? 1 : 0);
 }

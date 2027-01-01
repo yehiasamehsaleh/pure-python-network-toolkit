@@ -28,11 +28,18 @@
 
 const DEF_RESP = 1000;   // a heartbeat record larger than this is an oversized (leaked-memory) response
 
+// The names tshark itself prints with -E header=y
+const ALIAS = {
+  'frame.number': 'frame',
+  'tls.record.content_type': 'ct',
+  'tls.record.length': 'rec_len',
+  'tls.heartbeat_message.payload_length': 'hb_len',
+};
 function parseTable(text) {
   const lines = text.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));
   if (!lines.length) return [];
   const split = (l) => (l.indexOf('\t') !== -1 ? l.split('\t') : l.trim().split(/\s+/));
-  const header = split(lines[0]).map((h) => h.trim());
+  const header = split(lines[0]).map((h) => { const n = h.trim(); return ALIAS[n] || n; });
   return lines.slice(1).map((l) => { const c = split(l); const r = {}; header.forEach((h, j) => { r[h] = (c[j] || '').trim(); }); return r; });
 }
 const num = (v) => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : null; };
@@ -40,7 +47,10 @@ const num = (v) => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : 
 function detect(rows, opts) {
   const respT = (opts && opts.respThreshold) || DEF_RESP;
   const findings = [];
-  for (const r of rows) {
+  for (const r of rows.flatMap((row) => { // a frame can carry several records: "23,24"
+    const list = (k) => (row[k] || '').split(','), ct = list('ct'), len = list('rec_len'), hb = list('hb_len'); let k = 0;
+    return ct.map((c, i) => ({ ...row, ct: c, rec_len: len[i], hb_len: num(c) === 24 ? hb[k++] : '' }));
+  })) {
     if (num(r['ct']) !== 24) continue;                 // only TLS heartbeat records
     const recLen = num(r['rec_len']);
     const hbLen = num(r['hb_len']);
@@ -59,7 +69,7 @@ function detect(rows, opts) {
 
 const SURICATA_SIG =
   'alert tls any any -> any any (msg:"Heartbleed over-read (CVE-2014-0160)"; flow:established; ' +
-  'content:"|18 03|"; depth:2; byte_test:2,>,200,3,relative; threshold:type limit,track by_src,count 1,seconds 60; ' +
+  'content:"|18 03|"; depth:2; byte_test:2,>,200,4,relative; threshold:type limit,track by_src,count 1,seconds 60; ' +
   'classtype:attempted-recon; sid:1000160; rev:1;)';
 
 function usage() {
@@ -87,6 +97,9 @@ function selftest() {
   // (e) suricata sig is emitted and well-formed
   ck('e: suricata sig present', /CVE-2014-0160/.test(SURICATA_SIG) && /sid:\d+/.test(SURICATA_SIG));
 
+  const own = detect(parseTable('frame.number\ttls.record.content_type\ttls.record.length\ttls.heartbeat_message.payload_length\n1\t24,24\t35,3\t16,16384'));
+  ck('f: the column names tshark prints; the second record of a frame', own.length === 1 && own[0].verdict === 'heartbleed-request' && own[0].record_len === 3, JSON.stringify(own));
+  ck('g: signature reads the payload length, 4 bytes behind the match', /byte_test:2,>,200,4,relative/.test(SURICATA_SIG));
   console.log(fails ? `SELFTEST FAILED (${fails})` : 'SELFTEST OK');
   process.exit(fails ? 1 : 0);
 }

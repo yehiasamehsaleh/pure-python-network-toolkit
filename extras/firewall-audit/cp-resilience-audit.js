@@ -55,6 +55,8 @@ function detectPlatform(text) {
 
 function audit(text) {
   const platform = detectPlatform(text);
+  // a commented line or "no ..." configures nothing
+  text = text.split(/\r?\n/).filter((l) => !/^\s*(?:[#!;]|no\s)/i.test(l)).join('\n');
   const controls = CONTROLS.map((c) => {
     const m = text.match(c.re);
     return { key: c.key, name: c.name, present: !!m, evidence: m ? m[0].trim().slice(0, 80) : null, fix: c.fix };
@@ -120,6 +122,7 @@ function selftest() {
   // boundary: exactly at capacity
   ck('d3: steady == table -> exhaust (>=)', estimate(1200000, 120, 10000).willExhaust === true);
 
+  if (audit('# net.ipv4.tcp_syncookies = 1\nno ip arp inspection vlan 10\n').presentCount !== 0) { fails++; console.log('FAIL commented and negated lines are no controls'); }
   console.log(fails ? `SELFTEST FAILED (${fails})` : 'SELFTEST OK');
   process.exit(fails ? 1 : 0);
 }

@@ -29,6 +29,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
 
 # OID -> short attribute name
@@ -88,7 +89,8 @@ def parse_dn(dn):
     dn = dn.strip()
     out = {}
     if dn.startswith("/"):
-        pairs = [p for p in dn.split("/") if p]
+        # a slash inside a value is followed by no "NAME="
+        pairs = [p.lstrip("/") for p in re.split(r"/(?=[A-Za-z][\w.]*=)", dn) if p]
     else:
         # RFC4514: split on commas not preceded by a backslash
         pairs, cur, esc = [], "", False
@@ -166,10 +168,12 @@ def classify(issuer, subject=None):
 
     # dridex: valid country code + that country's capital as L (self-signed)
     c = g("C").upper()
-    if c in _CAPITALS and g("L").lower().replace(" ", "") == _CAPITALS[c]:
-        conf = "medium" if self_signed in (True, None) else "low"
+    # a certificate of a real issuer with a capital in it is an ordinary one: Dridex signs its own
+    if c in _CAPITALS and g("L").lower().replace(" ", "") == _CAPITALS[c] and self_signed is not False:
+        conf = "medium" if self_signed else "low"
         return _res("dridex", conf, self_signed,
-                    [f"C={c} + L={g('L')} (country's capital), self-signed"])
+                    [f"C={c} + L={g('L')} (country's capital)"
+                     + {True: ", self-signed", None: ", self-signed or not is unknown"}[self_signed]])
 
     # qakbot: high-entropy random O or CN (gibberish)
     for k in ("O", "CN"):
@@ -219,13 +223,18 @@ def cert_anomalies(issuer, subject, not_before=None, not_after=None, max_days=82
         d = (d or "").strip()
         if not d:
             return None
+        if re.fullmatch(r"\d{12}Z|\d{14}Z", d):   # ASN.1 UTCTime (2-digit year) and GeneralizedTime: the length tells
+            try:
+                return datetime.datetime.strptime(d, "%y%m%d%H%M%SZ" if len(d) == 13 else "%Y%m%d%H%M%SZ")
+            except ValueError:
+                pass   # silent-ok: reported below
         for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S",
-                    "%Y%m%d%H%M%SZ", "%y%m%d%H%M%SZ",  # ASN.1 GeneralizedTime (4-digit yr) + UTCTime (2-digit yr)
                     "%b %d %H:%M:%S %Y GMT", "%b %d %H:%M:%S %Y"):
             try:
                 return datetime.datetime.strptime(d, fmt)
             except ValueError:
-                pass
+                pass   # silent-ok: the next form is tried, and the end reports it
+        print("date %r could not be read: it was not checked" % d, file=sys.stderr)
         return None
 
     nb, na = _parse(not_before), _parse(not_after)
@@ -300,7 +309,8 @@ def _decode_name(name_content):
             if len(items) < 2:
                 continue
             oid = _decode_oid(items[0][2])
-            val = items[1][2].decode("utf-8", "replace")
+            enc = {0x1E: "utf-16-be", 0x14: "latin-1"}.get(items[1][0], "utf-8")   # BMPString, TeletexString
+            val = items[1][2].decode(enc, "replace")
             dn[_OID_ATTR.get(oid, oid)] = val
     return dn
 
@@ -323,12 +333,21 @@ def parse_cert_der(der):
     return issuer, subject
 
 
+def cert_validity(der):
+    """(notBefore, notAfter) of a DER certificate as ASN.1 time strings."""
+    tbs = _children(_children(_read_tlv(der, 0)[2])[0][2])
+    times = _children(tbs[4 if tbs[0][0] == 0xA0 else 3][2])
+    return tuple(t[2].decode("ascii", "replace") for t in times[:2])
+
+
+def pem_to_der(text):
+    """The first certificate of a PEM file (a chain has the server's own one first)."""
+    m = re.search(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", text, re.S)
+    return base64.b64decode(m.group(1) if m else "".join(ln for ln in text.splitlines() if "-----" not in ln))
+
+
 def parse_cert_pem(text):
-    b64 = "".join(
-        line for line in text.splitlines()
-        if line and "-----" not in line
-    )
-    return parse_cert_der(base64.b64decode(b64))
+    return parse_cert_der(pem_to_der(text))
 
 
 # --------------------------------------------------------------------------- render
@@ -498,9 +517,14 @@ def selftest():
     names = [a["anomaly"] for a in an]
     check("self_signed" in names and "overly_long_validity" in names,
           "cert_anomalies: self-signed + overly-long validity flagged")
+    import datetime
+
+    def day(n):  # relative to today: a fixed date would run out
+        return (datetime.date.today() + datetime.timedelta(n)).isoformat()
+
     ca = cert_anomalies({"CN": "real.example.com", "O": "DigiCert Inc", "C": "US"},
                         {"CN": "shop.example.com", "O": "Example Ltd"},
-                        not_before="2026-10-01", not_after="2026-12-30")  # 90d, in date, not self-signed
+                        not_before=day(-10), not_after=day(80))  # 90 days, in date, not self-signed
     check(ca == [], "cert_anomalies: real 90-day in-date cert is clean")
     exp = cert_anomalies(dn, {"CN": "other"}, not_after="2000-01-01")
     check(any(a["anomaly"] == "expired" for a in exp), "cert_anomalies: expired cert flagged")
@@ -509,6 +533,15 @@ def selftest():
     # ASN.1 UTCTime (2-digit year) notAfter must be parsed (real certs use it for years < 2050)
     utc = cert_anomalies({"CN": "x"}, {"CN": "y"}, not_after="250101000000Z")
     check(any(a["anomaly"] == "expired" for a in utc), "cert_anomalies: UTCTime (2-digit yr) expired parsed")
+
+    soon = datetime.date.today() + datetime.timedelta(80)
+    check(cert_anomalies({"CN": "x"}, {"CN": "y"}, not_before="261221000000Z", not_after="270301000000Z", max_days=100) == []
+          or soon > datetime.date(2027, 3, 1), "UTCTime 261221... is the year 2026, not 2612")
+    check(cert_validity(der) == ("240101000000Z", "250101000000Z"), "validity dates are read from the certificate")
+    check(parse_cert_pem(pem + pem.replace("MII", "AAA", 1)) == (iss, iss), "PEM chain: the first certificate counts")
+    check(parse_dn("/C=US/O=A/B Corp/CN=x") == {"C": "US", "O": "A/B Corp", "CN": "x"}, "parse_dn: slash inside a value")
+    ns = classify(dr_dn, parse_dn("/CN=www.example.com"))
+    check(ns["family"] != "dridex", "a capital in a certificate of another issuer is no sign of dridex")
 
     print("SELFTEST OK" if ok else "SELFTEST FAILED")
     return 0 if ok else 1
@@ -543,10 +576,11 @@ def main():
         with open(path, "rb") as fh:
             raw = fh.read()
         try:
-            if args.pem:
-                issuer, subject = parse_cert_pem(raw.decode("utf-8", "replace"))
-            else:
-                issuer, subject = parse_cert_der(raw)
+            der = pem_to_der(raw.decode("utf-8", "replace")) if args.pem else raw
+            issuer, subject = parse_cert_der(der)
+            begin, end = cert_validity(der)
+            args.not_before = args.not_before or begin
+            args.not_after = args.not_after or end
         except Exception as e:  # noqa: BLE001 - surface any parse failure cleanly
             ap.error(f"could not parse certificate: {e}")
     elif args.issuer:

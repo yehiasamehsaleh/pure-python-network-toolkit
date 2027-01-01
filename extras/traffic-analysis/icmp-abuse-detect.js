@@ -27,8 +27,13 @@ function parseTable(text) {
   const lines = text.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));
   if (!lines.length) return [];
   const split = (l) => (l.indexOf('\t') !== -1 ? l.split('\t') : l.trim().split(/\s+/));
-  const header = split(lines[0]).map((h) => h.trim());
-  return lines.slice(1).map((l) => { const c = split(l); const r = {}; header.forEach((h, j) => { r[h] = (c[j] || '').trim(); }); return r; });
+  // tshark writes the full field name into the header
+  const short = { 'frame.number': 'frame', 'icmp.redir_gw': 'redir_gw', 'data.data': 'data' };
+  const header = split(lines[0]).map((h) => short[h.trim()] || h.trim());
+  return lines.slice(1).map((l) => { const c = split(l); const r = {}; header.forEach((h, j) => { r[h] = (c[j] || '').trim(); });
+    // an ICMP error quotes the packet it is about, and tshark then lists both values: the first is the outer one
+    for (const h of ['ip.src', 'ip.dst', 'icmp.type', 'icmp.code']) if (r[h]) r[h] = r[h].split(',')[0];
+    return r; });
 }
 const num = (v) => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : null; };
 const isBroadcast = (ip) => /\.255$/.test(ip || '') || ip === '255.255.255.255' || /^ff0/i.test(ip || '');
@@ -119,6 +124,11 @@ function selftest() {
   for (let i = 0; i < 6; i++) redir += '5\t1\t10.6.6.6\n';
   ck('c2: 6 redirects (no allow-list) -> flagged', detect(parseTable(redir), {}).some((f) => f.rule === 'icmp-redirect-abuse'));
   ck('c3: redirect to allowed gw -> not flagged', !detect(parseTable('icmp.type\ticmp.code\tredir_gw\n5\t1\t10.0.0.1'), { allowGw: ['10.0.0.1'] }).some((f) => f.rule === 'icmp-redirect-abuse'));
+
+  // the header as tshark writes it, with the quoted packet's addresses
+  const real = 'frame.number\tip.src\tip.dst\ticmp.type\ticmp.code\tdata.len\ticmp.redir_gw\tdata\n1\t10.0.0.1,10.0.0.5\t10.0.0.5,9.9.9.9\t5\t1\t\t10.0.0.1\t\n';
+  ck('c4: tshark header, allowed gateway -> not flagged', detect(parseTable(real), { allowGw: ['10.0.0.1'] }).length === 0);
+  ck('c5: tshark header, foreign gateway is named', /10\.0\.0\.1/.test((detect(parseTable(real), { allowGw: ['10.0.0.2'] })[0] || {}).evidence));
 
   // (d) ptunnel magic in payload; a normal ping payload stays clean
   ck('d: ptunnel magic d5200880 -> flagged', detect(parseTable('data\nd520088000112233'), {}).some((f) => f.rule === 'ptunnel-magic'));

@@ -135,7 +135,7 @@ function selftest() {
   eq('path6 diameter', treeDiameter(p6), 5);
 
   // differential: 100 random trees vs brute-force oracles
-  const rng = (seed => () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff))(7);
+  const rng = (seed => () => (seed = (seed * 48271) % 0x7fffffff))(7);
   let diaOk = true, cenOk = true, depOk = true;
   for (let trial = 0; trial < 100 && diaOk && cenOk && depOk; trial++) {
     const n = 2 + rng() % 29;

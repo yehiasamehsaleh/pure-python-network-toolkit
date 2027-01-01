@@ -33,7 +33,8 @@ Modes:
 
 Options:
   --threshold N     OOK threshold (0-1, auto if omitted)
-  --rate N          Samples per symbol (auto-detect from shortest run)
+  --rate N          --ook: samples per symbol (auto-detect from shortest run)
+                    --am/--fm on raw I/Q data: samples per second (default 2048000)
   --raw             Output raw bits without grouping
   --carrier N       AM carrier frequency for bandpass (Hz)
   --output <file>   Write demodulated audio to WAV
@@ -93,6 +94,7 @@ function readSamples(buf, wavInfo) {
   const ch = fmt.numChannels;
   const bytesPerSample = bps / 8;
   const nSamples = Math.floor(dataSize / (bytesPerSample * ch));
+  if (![8, 16, 24, 32].includes(bps) && !(bps === 64 && fmt.audioFormat === 3)) throw new Error(bps + '-bit samples are not supported');
   const samples = new Float64Array(nSamples);
 
   for (let i = 0; i < nSamples; i++) {
@@ -103,6 +105,10 @@ function readSamples(buf, wavInfo) {
       val = (buf[off] - 128) / 128;
     } else if (bps === 16) {
       val = buf.readInt16LE(off) / 32768;
+    } else if (bps === 24) {
+      val = buf.readIntLE(off, 3) / 8388608;
+    } else if (bps === 64 && fmt.audioFormat === 3) {
+      val = buf.readDoubleLE(off);
     } else if (bps === 32 && fmt.audioFormat === 3) {
       // IEEE float
       val = buf.readFloatLE(off);
@@ -242,7 +248,9 @@ function decodeOOK(samples, opts) {
   // a smooth envelope. When samplesPerSymbol is known, use sps/4.
   // When unknown, detect carrier via FFT and use 3x its period.
   let windowSize;
-  if (samplesPerSymbol && samplesPerSymbol > 1) {
+  if (opts.envelope) {
+    windowSize = 1; // the magnitude of I/Q data has no carrier to smooth away
+  } else if (samplesPerSymbol && samplesPerSymbol > 1) {
     windowSize = Math.max(2, Math.floor(samplesPerSymbol / 4));
   } else {
     // Auto-detect carrier frequency from the dominant FFT peak
@@ -353,14 +361,15 @@ function findRepeats(bits) {
 
 // ======================== AM Demodulation ========================
 
-function demodAM(samples, sampleRate, carrierHz) {
+// isEnvelope: samples are the magnitude of I/Q data, which is the envelope already
+function demodAM(samples, sampleRate, carrierHz, isEnvelope) {
   // Envelope detection via absolute value + low-pass filter
   const abs = new Float64Array(samples.length);
   for (let i = 0; i < samples.length; i++) abs[i] = Math.abs(samples[i]);
 
   // Low-pass filter: moving average with cutoff roughly sampleRate/carrier
-  const cutoff = carrierHz || autoDetectCarrier(samples, sampleRate);
-  const windowLen = Math.max(2, Math.round(sampleRate / (cutoff * 2)));
+  const cutoff = isEnvelope ? 0 : carrierHz || autoDetectCarrier(samples, sampleRate);
+  const windowLen = isEnvelope ? 1 : Math.max(2, Math.round(sampleRate / (cutoff * 2)));
   const out = lowPass(abs, windowLen);
 
   // Remove DC offset
@@ -405,6 +414,22 @@ function autoDetectCarrier(samples, sampleRate) {
 }
 
 // ======================== FM Demodulation ========================
+
+// I/Q data: the frequency is the angle from one sample to the next. The magnitude says nothing about it.
+function demodFMIQ(iq, sampleRate) {
+  const out = new Float64Array(iq.length);
+  for (let i = 1; i < iq.length; i++) {
+    const a = iq[i - 1], b = iq[i];
+    out[i] = Math.atan2(b.im * a.re - b.re * a.im, b.re * a.re + b.im * a.im) / (2 * Math.PI) * sampleRate;
+  }
+  if (iq.length > 1) out[0] = out[1];
+  // The mean is the distance of the carrier from the tuned frequency, not sound
+  const offset = out.reduce((x, y) => x + y, 0) / (out.length || 1);
+  let max = 0;
+  for (let i = 0; i < out.length; i++) { out[i] -= offset; max = Math.max(max, Math.abs(out[i])); }
+  if (max > 0) for (let i = 0; i < out.length; i++) out[i] /= max;
+  return { samples: out, sampleRate, offsetHz: offset };
+}
 
 function demodFM(samples, sampleRate) {
   // Analytic signal via Hilbert transform (FFT-based)
@@ -727,6 +752,23 @@ function selftest() {
     console.log('  [11] OOK full WAV round-trip: PASS');
   }
 
+  // 24-bit samples, and I/Q data: angle for FM, magnitude for AM and OOK
+  {
+    const w = buildWavBuffer(new Float64Array([0.5, -0.25]), 8000), wav24 = Buffer.concat([w.subarray(0, 44), Buffer.from([0, 0, 0x40, 0, 0, 0xe0])]);
+    wav24.writeUInt16LE(24, 34); wav24.writeUInt16LE(3, 32); wav24.writeUInt32LE(6, 40);
+    const got = readSamples(wav24, parseWav(wav24));
+    assert(got.length === 2 && got[0] === 0.5 && got[1] === -0.25, '24-bit samples: ' + got);
+    const rate = 48000, iq = []; let phase = 0;
+    for (let i = 0; i < 4800; i++) { phase += 2 * Math.PI * (2000 + 3000 * Math.sin(2 * Math.PI * 440 * i / rate)) / rate; iq.push({ re: Math.cos(phase), im: Math.sin(phase) }); }
+    const fm = demodFMIQ(iq, rate);
+    let worst = 0; for (let i = 1; i < 4800; i++) worst = Math.max(worst, Math.abs(fm.samples[i] - Math.sin(2 * Math.PI * 440 * i / rate)));
+    assert(worst < 0.01 && Math.abs(fm.offsetHz - 2000) < 5, 'FM from I/Q: ' + worst + ' ' + fm.offsetHz);
+    const bits = '1101001', on = Float64Array.from([...('00' + bits + '00')].flatMap((b) => Array(100).fill(+b)));
+    assert(decodeOOK(on, { envelope: true }).bitString === bits, 'OOK from the magnitude');
+    const tone = Float64Array.from({ length: 4800 }, (_, i) => 1 + 0.5 * Math.sin(2 * Math.PI * 440 * i / rate));
+    assert(Math.abs(demodAM(tone, rate, null, true).samples[100] - Math.sin(2 * Math.PI * 440 * 100 / rate)) < 0.01, 'AM from the magnitude');
+  }
+
   console.log(`\nSELFTEST OK (${n} assertions passed)`);
 }
 
@@ -763,14 +805,15 @@ function main() {
     process.exit(0);
   }
 
-  let samples, sampleRate;
+  let samples, sampleRate, iq = null;
   if (isWav) {
     const wavInfo = parseWav(buf);
     sampleRate = wavInfo.fmt.sampleRate;
     samples = readSamples(buf, wavInfo);
   } else {
-    // Raw IQ - use magnitude as real signal
-    const iq = readIQ(buf);
+    // Raw IQ: the magnitude carries OOK and AM, the angle FM
+    iq = readIQ(buf);
+    if (!iq.length) { console.error('NOT ANALYZED: no I/Q samples in the file'); process.exit(2); }
     sampleRate = getNum('--rate') || 2048000; // default 2.048 MHz (common SDR rate)
     samples = new Float64Array(iq.length);
     for (let i = 0; i < iq.length; i++) {
@@ -780,6 +823,7 @@ function main() {
 
   if (getArg('--ook') !== null) {
     const result = decodeOOK(samples, {
+      envelope: iq !== null,
       threshold: getNum('--threshold'),
       rate: getNum('--rate'),
     });
@@ -795,7 +839,7 @@ function main() {
       console.log(`Bits: ${result.bitString}`);
     }
   } else if (getArg('--am') !== null) {
-    const result = demodAM(samples, sampleRate, getNum('--carrier'));
+    const result = demodAM(samples, sampleRate, getNum('--carrier'), iq !== null);
     console.log(`AM demodulated: ${result.samples.length} samples, carrier=${Math.round(result.carrierHz)} Hz`);
     if (outputFile) {
       const wavOut = buildWavBuffer(result.samples, sampleRate);
@@ -803,7 +847,7 @@ function main() {
       console.log(`Written to: ${outputFile}`);
     }
   } else if (getArg('--fm') !== null) {
-    const result = demodFM(samples, sampleRate);
+    const result = iq ? demodFMIQ(iq, sampleRate) : demodFM(samples, sampleRate);
     console.log(`FM demodulated: ${result.samples.length} samples`);
     if (outputFile) {
       const wavOut = buildWavBuffer(result.samples, sampleRate);
@@ -818,5 +862,5 @@ if (require.main === module) main();
 module.exports = {
   parseWav, readSamples, readIQ, buildWavBuffer,
   fft, nextPow2, computeSpectrum, findPeaks,
-  decodeOOK, findRepeats, demodAM, demodFM, getInfo,
+  decodeOOK, findRepeats, demodAM, demodFM, demodFMIQ, getInfo,
 };

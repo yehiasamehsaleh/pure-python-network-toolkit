@@ -12,7 +12,8 @@
  * Example:
  *   tshark -r cap.pcap -T fields -E header=y -e frame.number -e frame.time_epoch -e ip.version -e ip.proto \
  *     -e ip.src -e ip.dst -e ip.id -e ip.flags.mf -e ip.frag_offset -e ip.len -e icmp.type -e icmp.code
- *   (rename ip.version->ip.version, ip.flags.mf->mf, ip.frag_offset->frag_off for this tool's header)
+ *   (the names tshark prints are understood as they are; of a value like 1,17 - an ICMP error quotes the packet
+ *   it answers - the first one counts)
  *
  * Usage:
  *   node ip-anomaly-detect.js <capture.tsv>|-  [--json] [--internal-cidr 10.0.0.0/8]
@@ -20,14 +21,21 @@
  */
 'use strict';
 
+// The names tshark itself prints with -E header=y
+const ALIAS = {
+  'frame.number': 'frame',
+  'frame.time_epoch': 'time',
+  'ip.flags.mf': 'mf',
+  'ip.frag_offset': 'frag_off',
+};
 function parseTable(text) {
   const lines = text.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));
   if (!lines.length) return [];
   const split = (l) => (l.indexOf('\t') !== -1 ? l.split('\t') : l.trim().split(/\s+/));
-  const header = split(lines[0]).map((h) => h.trim());
-  return lines.slice(1).map((l) => { const c = split(l); const r = {}; header.forEach((h, j) => { r[h] = (c[j] || '').trim(); }); return r; });
+  const header = split(lines[0]).map((h) => { const n = h.trim(); return ALIAS[n] || n; });
+  return lines.slice(1).map((l) => { const c = split(l); const r = {}; header.forEach((h, j) => { if (!r[h]) r[h] = (c[j] || '').split(',')[0].trim(); }); return r; });
 }
-const num = (v) => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : null; };
+const num = (v) => { if (/^true$/i.test(v)) return 1; if (/^false$/i.test(v)) return 0; const n = parseInt(v, 10); return Number.isFinite(n) ? n : null; }; // tshark 4 prints flags as True / False
 
 function isMartianSrc(ip) {
   const m = ip && ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
@@ -81,7 +89,9 @@ function detect(rows) {
       const key = r['ip.id'] + '|' + (r['ip.src'] || '') + '|' + (r['ip.dst'] || '');
       const payload = Math.max(0, (num(r['ip.len']) || 0) - 20);   // assume 20-byte IP header
       if (!frags.has(key)) frags.set(key, []);
-      frags.get(key).push({ off: (off || 0) * 8, payload, mf });
+      const part = { off: (off || 0) * 8, payload, mf };
+      // the same fragment captured twice is no overlap
+      if (!frags.get(key).some((p) => p.off === part.off && p.payload === part.payload && p.mf === part.mf)) frags.get(key).push(part);
     }
   }
 
@@ -116,10 +126,11 @@ function detect(rows) {
       findings.push({ rule: 'ping-of-death', severity: 'high',
         evidence: `fragment set ${key.split('|')[0]} reassembles to ${total} bytes incl IP header (> 65535) - Ping of Death.` });
     }
-    for (let i = 1; i < parts.length; i++) {
-      if (parts[i].off < parts[i - 1].off + parts[i - 1].payload) {
+    for (let i = 1, end = 0; i < parts.length; i++) {
+      end = Math.max(end, parts[i - 1].off + parts[i - 1].payload);
+      if (parts[i].off < end) {
         findings.push({ rule: 'teardrop-overlap', severity: 'high',
-          evidence: `overlapping fragments in set ${key.split('|')[0]}: offset ${parts[i].off} < previous end ${parts[i - 1].off + parts[i - 1].payload} - Teardrop/overlap (FragmentSmack class).` });
+          evidence: `overlapping fragments in set ${key.split('|')[0]}: offset ${parts[i].off} < previous end ${end} - Teardrop/overlap (FragmentSmack class).` });
         break;
       }
     }
@@ -179,6 +190,9 @@ function selftest() {
   ck('f2: src==dst -> land-attack', detect(parseTable('ip.src\tip.dst\n1.2.3.4\t1.2.3.4')).some((f) => f.rule === 'land-attack'));
   ck('f3: normal public src -> no martian', !detect(parseTable('ip.src\tip.dst\n8.8.8.8\t1.2.3.4')).some((f) => f.rule === 'martian-source'));
 
+  const H = 'frame.number\tip.src\tip.dst\tip.id\tip.flags.mf\tip.frag_offset\tip.len\n', rules = (t) => detect(parseTable(H + t)).map((f) => f.rule).join();
+  ck('g: the names and True/False tshark prints', rules('1\ta\tb\t7\tTrue\t0\t60\n2\ta\tb\t7\tFalse\t3\t28') === 'teardrop-overlap');
+  ck('g2: one fragment captured twice is no overlap', rules('1\ta\tb\t7\tTrue\t0\t60\n2\ta\tb\t7\tTrue\t0\t60\n3\ta\tb\t7\tFalse\t5\t28') === '');
   console.log(fails ? `SELFTEST FAILED (${fails})` : 'SELFTEST OK');
   process.exit(fails ? 1 : 0);
 }

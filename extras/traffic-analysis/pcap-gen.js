@@ -38,7 +38,7 @@ const fs = require('fs');
 // -------------------------------------------------------------- byte helpers
 const ip2bytes = (s) => s.split('.').map((x) => parseInt(x, 10) & 0xff);
 const mac2bytes = (s) => s.split(':').map((x) => parseInt(x, 16) & 0xff);
-function ipChecksum(bytes) { // bytes = the 20-byte IPv4 header with checksum field zeroed
+function ipChecksum(bytes) { // Internet checksum; the checksum field in bytes is zero
   let sum = 0;
   for (let i = 0; i < bytes.length; i += 2) sum += (bytes[i] << 8) + (bytes[i + 1] || 0);
   while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
@@ -55,6 +55,11 @@ class Pcap {
   }
   ipv4(src, dst, proto, l4, { ttl = 64, id = 0 } = {}) {
     const total = 20 + l4.length;
+    if (proto === 6 && l4.length >= 20 && !l4[16] && !l4[17]) { // TCP checksum over addresses, protocol, length and segment
+      l4 = [...l4];
+      const c = ipChecksum([...ip2bytes(src), ...ip2bytes(dst), 0, 6, (l4.length >> 8) & 0xff, l4.length & 0xff, ...l4]);
+      l4[16] = c >> 8; l4[17] = c & 0xff;
+    }
     const h = [0x45, 0, (total >> 8) & 0xff, total & 0xff, (id >> 8) & 0xff, id & 0xff, 0x40, 0, ttl, proto, 0, 0, ...ip2bytes(src), ...ip2bytes(dst)];
     const ck = ipChecksum(h); h[10] = (ck >> 8) & 0xff; h[11] = ck & 0xff;
     return [...h, ...l4];
@@ -224,6 +229,12 @@ function selftest() {
   let s = 0; for (let i = 0; i < 20; i += 2) s += (iph[i] << 8) + iph[i + 1]; while (s >> 16) s = (s & 0xffff) + (s >> 16);
   ok((s & 0xffff) === 0xffff, 'ipv4: generated header checksum verifies (ones-complement sum = 0xffff)');
   ok(p.frames[0].src === '192.0.2.66', 'ipv4: source address round-trips');
+
+  // TCP checksum over the pseudo header, computed here on its own: it folds to 0xffff
+  const seg = b.subarray(ipStart + 20, 24 + 16 + b.readUInt32LE(24 + 8));
+  let t = 6 + seg.length; for (let i = 12; i < 20; i += 2) t += (iph[i] << 8) + iph[i + 1];
+  for (let i = 0; i < seg.length; i += 2) t += (seg[i] << 8) + (seg[i + 1] || 0); while (t >> 16) t = (t & 0xffff) + (t >> 16);
+  ok(t === 0xffff, 'tcp: generated checksum verifies');
 
   if (fails.length) { process.stdout.write(`SELFTEST FAILED (${fails.length}/${checks})\n` + fails.map((f) => '  - ' + f).join('\n') + '\n'); return 1; }
   process.stdout.write(`SELFTEST OK (${checks} checks)\n`); return 0;

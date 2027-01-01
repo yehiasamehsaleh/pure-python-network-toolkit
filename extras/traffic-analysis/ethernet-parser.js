@@ -64,6 +64,7 @@ const ETHERTYPES = {
 };
 
 function etherTypeName(val) {
+  if (val <= 1500) return `IEEE 802.3 length (${val} bytes, LLC follows)`;
   return ETHERTYPES[val] || `Unknown (0x${val.toString(16).padStart(4, '0')})`;
 }
 
@@ -91,12 +92,23 @@ function hexToBuffer(hex) {
   for (let line of lines) {
     line = line.trim();
     if (!line) continue;
-    // Strip hex-dump offset prefix: 4-8 hex digits followed by 2+ whitespace
+    // A dump line starts with an offset: "0010  ", "00000010: " (xxd) or "0x0010:  " (tcpdump).
     // (single space after 2 hex chars is normal hex data, not an offset)
-    line = line.replace(/^[0-9a-fA-F]{4,8}\s{2,}/, '');
-    // Strip ASCII column: appears after 2+ consecutive spaces at end of line
-    // (single-spaced hex pairs at the end are real data, not ASCII art)
-    line = line.replace(/\s{2,}\S+$/, '');
+    const dump = line.match(/^(?:0x)?[0-9a-fA-F]{4,8}(?::\s*|\s{2,})/i);
+    if (dump) {
+      // Up to 16 bytes in groups of 1 or 2; the text column, which can look like hex itself, comes after them.
+      // A gap of two spaces is allowed only in the middle, after 8 bytes.
+      let rest = line.slice(dump[0].length), n = 0, m;
+      while (n < 16 && (m = rest.match(/^(\s*)([0-9a-fA-F]{2}(?:[0-9a-fA-F]{2})?)(?=\s|$)/))) {
+        if (n && (m[1].length > 2 || (m[1].length === 2 && n !== 8))) break;
+        allHex += m[2];
+        n += m[2].length / 2;
+        rest = rest.slice(m[0].length);
+      }
+      continue;
+    }
+    // Strip a text column: 2+ spaces, then something that is not hex itself, at the end of the line
+    line = line.replace(/\s{2,}(?![0-9a-fA-F]+$)\S+$/, '');
     // Collect all hex characters (strip spaces, colons, dashes)
     allHex += line.replace(/[^0-9a-fA-F]/g, '');
   }
@@ -108,6 +120,15 @@ function hexToBuffer(hex) {
     throw new Error('No hex data found');
   }
   return Buffer.from(allHex, 'hex');
+}
+
+// Bytes of the packet inside the frame by its own header, or null when it has no such field.
+function networkLength(buf, offset, etherType) {
+  if (etherType <= 1500) return etherType;
+  if (etherType === 0x0800 && buf.length >= offset + 20 && buf[offset] >> 4 === 4) return buf.readUInt16BE(offset + 2) || null;
+  if (etherType === 0x86DD && buf.length >= offset + 40) return 40 + buf.readUInt16BE(offset + 4);
+  if (etherType === 0x0806) return 28;
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +172,13 @@ function parseEthernetFrame(buf) {
     offset += 2;
     etherType = buf.readUInt16BE(offset);
     offset += 2;
+    // further tags (QinQ): vlan is the outer one, innerVlans the ones inside it
+    while ((etherType === 0x8100 || etherType === 0x88A8 || etherType === 0x9100) && offset + 4 <= buf.length) {
+      const inner = buf.readUInt16BE(offset);
+      (result.innerVlans = result.innerVlans || []).push({ pcp: inner >> 13, dei: (inner >> 12) & 1, vid: inner & 0x0FFF, outerType: etherType });
+      etherType = buf.readUInt16BE(offset + 2);
+      offset += 4;
+    }
     result.payloadOffset = offset;
   }
 
@@ -179,8 +207,12 @@ function parseEthernetFrame(buf) {
       result.payload = buf.subarray(offset, payloadEndNoCRC);
     } else {
       // CRC doesn't match - could be no FCS, or corrupted frame
-      // If frame length looks like it includes FCS (>= 64), report mismatch
-      if (buf.length >= 64) {
+      // Most captures hold no FCS: the length in the packet inside tells whether 4 more bytes are there.
+      // When it does not tell, a frame of 64 bytes or more is taken as one with an FCS.
+      const inside = networkLength(buf, offset, etherType);
+      const without = inside === null ? null : Math.max(offset + inside, 60);
+      const noFcs = without !== null && (buf.length === without || buf.length === offset + inside);
+      if (buf.length >= 64 && !noFcs) {
         result.crc = {
           present: true,
           valid: false,
@@ -358,6 +390,20 @@ function selftest() {
   assert(bufDump.length === 16, 'Hex dump parsed length: ' + bufDump.length);
   assert(bufDump[0] === 0xaa, 'Hex dump first byte');
 
+  // A captured frame without FCS keeps all its bytes; the same frame with a wrong FCS is reported
+  const udp = Buffer.alloc(92, 0x41); udp[0] = 0x45; udp.writeUInt16BE(92, 2);
+  const plain = Buffer.concat([frame1.subarray(0, 14), udp]);
+  assert(parseEthernetFrame(plain).crc.present === false && parseEthernetFrame(plain).payloadLength === 92, 'no FCS: not called corrupted');
+  assert(parseEthernetFrame(Buffer.concat([plain, Buffer.from('01020304', 'hex')])).crc.valid === false, 'wrong FCS is reported');
+  const qinq = parseEthernetFrame(Buffer.concat([frame1.subarray(0, 12), Buffer.from('88a80064810000c80800', 'hex'), udp]));
+  assert(qinq.vlan.vid === 100 && qinq.innerVlans[0].vid === 200 && qinq.ipv4.srcIP === '65.65.65.65', 'two VLAN tags');
+  // dumps of xxd, tcpdump and tshark; the text column looks like hex
+  for (const d of ['00000000: 6265 2061 2062 6164 2020 6361 6665 2020  be a bad  cafe  \n00000010: 6162                                     ab\n',
+    '\t0x0000:  6265 2061 2062 6164 2020 6361 6665 2020\n\t0x0010:  6162\n',
+    '0000  62 65 20 61 20 62 61 64  20 20 63 61 66 65 20 20   be a bad  cafe  \n0010  61 62                                              ab\n']) {
+    assert(hexToBuffer(d).toString('latin1') === 'be a bad  cafe  ab', 'dump: ' + d.slice(0, 20));
+  }
+
   // Test 9: Minimum frame too short
   let threw = false;
   try { parseEthernetFrame(Buffer.alloc(10)); } catch (e) { threw = true; }
@@ -393,6 +439,7 @@ function printFrame(parsed) {
   if (parsed.vlan) {
     console.log('VLAN ID:       ' + parsed.vlan.vid + ' (PCP=' + parsed.vlan.pcp + ', DEI=' + parsed.vlan.dei + ')');
   }
+  for (const v of parsed.innerVlans || []) console.log('Inner VLAN ID: ' + v.vid + ' (PCP=' + v.pcp + ', DEI=' + v.dei + ')');
   console.log('EtherType:     0x' + parsed.etherType.toString(16).padStart(4, '0') + ' (' + parsed.etherTypeName + ')');
   console.log('Payload:       ' + parsed.payloadLength + ' bytes');
   if (parsed.crc && parsed.crc.present) {

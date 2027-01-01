@@ -107,7 +107,11 @@ function parseTrace(a) {
   } else {
     throw new Error('need a trace: --trace <file> | --json <[[t,s],...]> | --dirs "s1,s2,.."');
   }
-  const times = rows.map(r => r[0]), sizes = rows.map(r => r[1]);
+  // a line without two numbers is no packet
+  const good = rows.filter(r => Number.isFinite(r[0]) && Number.isFinite(r[1]));
+  if (good.length < rows.length) console.error(`${rows.length - good.length} of ${rows.length} trace entries are not "time size" and were left out`);
+  if (rows.length && !good.length) throw new Error('no "time size" entry in the trace');
+  const times = good.map(r => r[0]), sizes = good.map(r => r[1]);
   return { times, sizes };
 }
 
@@ -420,6 +424,14 @@ function selftest() {
 
   // --- malformed ---
   let threw = false; try { parseTrace({}); } catch (e) { threw = true; } ok(threw, 'no-trace rejected');
+
+  { // an entry that is no packet is left out and reported; a trace of nothing else is an error
+    const say = console.error; console.error = () => {};
+    const kept = parseTrace({ json: '[[0,100],["x",5],[1,-50]]' }).sizes.join() === '100,-50';
+    let refused = false; try { parseTrace({ json: '[["a","b"]]' }); } catch (e) { refused = true; }
+    console.error = say;
+    ok(kept, 'broken trace entry is left out'); ok(refused, 'trace without any packet is an error');
+  }
 
   console.log(`\nSELFTEST ${fail === 0 ? 'OK' : 'FAILED'}: ${pass} passed, ${fail} failed`);
   process.exit(fail === 0 ? 0 : 3);

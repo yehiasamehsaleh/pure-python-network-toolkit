@@ -13,8 +13,8 @@
  *     time         frame epoch seconds (frame.time_epoch)   [optional; absent -> single window]
  *     eth.src      source MAC (eth.src)
  *     eth.dst      destination MAC (eth.dst)
- *     vlan.tags    COUNT of 802.1Q tags on the frame (0/1/2...). With tshark, derive from the
- *                  number of vlan.id values, e.g. `-e vlan.id` then count comma-separated ids.
+ *     vlan.tags    COUNT of 802.1Q tags on the frame (0/1/2...). With tshark `-e vlan.id` the
+ *                  comma-separated ids are counted.
  *     dhcp.type    DHCP message type int (1=DISCOVER 2=OFFER 3=REQUEST 5=ACK) (dhcp.option.dhcp)
  *     dhcp.router  offered gateway IP in an OFFER/ACK (dhcp.option.router)
  *     dhcp.dns     offered DNS IP in an OFFER/ACK (dhcp.option.domain_name_server)
@@ -43,16 +43,25 @@ const DEF = {
 };
 
 // Parse a header TSV / whitespace table into row objects keyed by column name.
+// The names tshark itself prints with -E header=y
+const ALIAS = {
+  'frame.time_epoch': 'time',
+  'vlan.id': 'vlan.ids',
+  'dhcp.option.dhcp': 'dhcp.type',
+  'dhcp.option.router': 'dhcp.router',
+  'dhcp.option.domain_name_server': 'dhcp.dns',
+};
 function parseTable(text) {
   const lines = text.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));
   if (!lines.length) return [];
   const split = (l) => (l.indexOf('\t') !== -1 ? l.split('\t') : l.trim().split(/\s+/));
-  const header = split(lines[0]).map((h) => h.trim());
+  const header = split(lines[0]).map((h) => { const n = h.trim(); return ALIAS[n] || n; });
   const rows = [];
   for (let i = 1; i < lines.length; i++) {
     const cells = split(lines[i]);
     const row = {};
     header.forEach((h, j) => { row[h] = (cells[j] !== undefined ? cells[j] : '').trim(); });
+    if (row['vlan.ids'] !== undefined && row['vlan.tags'] === undefined) row['vlan.tags'] = String(row['vlan.ids'].split(',').filter(Boolean).length);
     rows.push(row);
   }
   return rows;
@@ -113,7 +122,7 @@ function detect(rows, opts) {
   const offers = rows.filter((r) => { const t = num(r['dhcp.type']); return t === 2 || t === 5; });
   if (offers.length) {
     const gws = new Set(), dnss = new Set();
-    for (const r of offers) { if (r['dhcp.router']) gws.add(r['dhcp.router']); if (r['dhcp.dns']) dnss.add(r['dhcp.dns']); }
+    for (const r of offers) { for (const g of (r['dhcp.router'] || '').split(',')) if (g) gws.add(g); for (const d of (r['dhcp.dns'] || '').split(',')) if (d) dnss.add(d); }
     const allowGw = (opts && opts.allowGw) || null;
     const allowDns = (opts && opts.allowDns) || null;
     if (allowGw) {
@@ -215,6 +224,8 @@ function selftest() {
   const spreadF = detect(parseTable(spread), { window: 2 });
   ck('60 MACs across windows -> no flood (windowing works)', !spreadF.some((f) => f.rule === 'cam-mac-flood'));
 
+  const own = detect(parseTable('frame.time_epoch\tvlan.id\tdhcp.option.dhcp\tdhcp.option.router\n1\t1,20\t2\t10.0.0.66'), { allowGw: ['10.0.0.1'] }).map((f) => f.rule).sort().join();
+  ck('the column names tshark prints', own === 'rogue-dhcp,vlan-double-tag', own);
   console.log(fails ? `SELFTEST FAILED (${fails})` : 'SELFTEST OK');
   process.exit(fails ? 1 : 0);
 }

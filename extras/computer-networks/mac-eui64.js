@@ -97,7 +97,13 @@ function classifyMac(s) {
 // multiple "::", bad groups, and wrong length.
 function parseV6(s) {
   if (typeof s !== 'string') throw new Error('IPv6 must be a string');
-  const str = s.trim().toLowerCase();
+  let str = s.trim().toLowerCase();
+  const v4 = str.match(/^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/); // last 32 bits written as IPv4
+  if (v4) {
+    const o = v4.slice(2).map(Number);
+    if (o.some((x) => x > 255)) throw new Error('bad IPv4 part in IPv6: ' + s);
+    str = v4[1] + ((o[0] << 8) | o[1]).toString(16) + ':' + ((o[2] << 8) | o[3]).toString(16);
+  }
   if (str.indexOf('::') !== str.lastIndexOf('::')) {
     throw new Error('bad IPv6 (more than one "::"): ' + s);
   }
@@ -110,6 +116,7 @@ function parseV6(s) {
     head = str.split(':');
     tail = [];
   }
+  if (head.length + tail.length > (str.includes('::') ? 7 : 8)) throw new Error('bad IPv6 (too many groups): ' + s);
   const groups = head.concat(Array(8 - head.length - tail.length).fill('0')).concat(tail);
   if (!str.includes('::') && groups.length !== 8) {
     throw new Error('bad IPv6 (need 8 groups or "::"): ' + s);
@@ -344,6 +351,7 @@ function selftest() {
   throws('v6 reject double-::', () => parseV6('2001::db8::1'));
   throws('v6 reject bad group', () => parseV6('2001:db8:zzzz::1'));
 
+  ok('IPv4-mapped address', classifyV6('::ffff:1.2.3.4').type.startsWith('IPv4-mapped'));
   console.log((fail === 0 ? 'SELFTEST OK' : 'SELFTEST FAILED') + ' (' + pass + ' passed, ' + fail + ' failed)');
   return fail === 0 ? 0 : 1;
 }

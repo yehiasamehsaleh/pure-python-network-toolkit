@@ -102,10 +102,19 @@ function decodeBCDNumber(data, length) {
   for (let i = 0; i < numBytes; i++) {
     const lo = data[i] & 0x0F;
     const hi = (data[i] >> 4) & 0x0F;
-    if (lo <= 9) number += lo.toString();
-    if (hi <= 9 && number.length < length) number += hi.toString();
+    // 10-14 are * # a b c, 15 fills up an odd number
+    if (lo < 15 && number.length < length) number += '0123456789*#abc'[lo];
+    if (hi < 15 && number.length < length) number += '0123456789*#abc'[hi];
   }
   return number;
+}
+
+// Address field: number of digits(1) type(1) digits. Type 5 is a name in 7-bit letters.
+function decodeAddress(buf, pos) {
+  const digits = buf[pos], ton = (buf[pos + 1] >> 4) & 0x07, bytes = Math.ceil(digits / 2);
+  const data = buf.subarray(pos + 2, pos + 2 + bytes);
+  const text = ton === 5 ? decodeGSM7(data, Math.floor(digits * 4 / 7), 0) : (ton === 1 ? '+' : '') + decodeBCDNumber(data, digits);
+  return { text, next: digits > 0 ? pos + 2 + bytes : pos + 1 };
 }
 
 // ---------------------------------------------------------------------------
@@ -150,15 +159,9 @@ function decodeSMSPDU(hexStr) {
   if (mti === 0) {
     // SMS-DELIVER
     // TP-OA (Originating Address)
-    const oaLen = buf[pos++]; // number of digits
-    if (oaLen > 0) {
-      const oaType = buf[pos++];
-      const oaNumType = (oaType >> 4) & 0x07;
-      const oaBytes = Math.ceil(oaLen / 2);
-      const oaNumber = decodeBCDNumber(buf.subarray(pos, pos + oaBytes), oaLen);
-      result.sender = (oaNumType === 1 ? '+' : '') + oaNumber;
-      pos += oaBytes;
-    }
+    const from = decodeAddress(buf, pos);
+    if (buf[pos] > 0) result.sender = from.text;
+    pos = from.next;
 
     // TP-PID (Protocol Identifier)
     result.pid = buf[pos++];
@@ -175,29 +178,17 @@ function decodeSMSPDU(hexStr) {
       pos += 7;
     }
 
-    // TP-UDL (User Data Length)
-    const udl = buf[pos++];
-    result.userDataLength = udl;
-
-    // TP-UD (User Data)
-    const udBytes = buf.subarray(pos);
-    result.userData = decodeUserData(udBytes, udl, encoding.type);
-    result.userDataHex = udBytes.toString('hex');
+    // TP-UDL (User Data Length) and TP-UD (User Data)
+    readUserData(result, buf, pos, encoding.type, firstOctet);
 
   } else if (mti === 1) {
     // SMS-SUBMIT
     result.messageRef = buf[pos++];
 
     // TP-DA (Destination Address)
-    const daLen = buf[pos++];
-    if (daLen > 0) {
-      const daType = buf[pos++];
-      const daNumType = (daType >> 4) & 0x07;
-      const daBytes = Math.ceil(daLen / 2);
-      const daNumber = decodeBCDNumber(buf.subarray(pos, pos + daBytes), daLen);
-      result.destination = (daNumType === 1 ? '+' : '') + daNumber;
-      pos += daBytes;
-    }
+    const to = decodeAddress(buf, pos);
+    if (buf[pos] > 0) result.destination = to.text;
+    pos = to.next;
 
     result.pid = buf[pos++];
     const dcs = buf[pos++];
@@ -208,29 +199,52 @@ function decodeSMSPDU(hexStr) {
     // TP-VP (Validity Period) - depends on VPF bits
     const vpf = (firstOctet >> 3) & 0x03;
     if (vpf === 2) { pos++; } // relative: 1 byte
-    else if (vpf === 3) { pos += 7; } // absolute: 7 bytes
+    else if (vpf === 3 || vpf === 1) { pos += 7; } // absolute or enhanced: 7 bytes
 
-    const udl = buf[pos++];
-    result.userDataLength = udl;
-    const udBytes = buf.subarray(pos);
-    result.userData = decodeUserData(udBytes, udl, encoding.type);
-    result.userDataHex = udBytes.toString('hex');
+    readUserData(result, buf, pos, encoding.type, firstOctet);
   }
 
   return result;
 }
 
+// Length(1) and text. With the header flag (0x40) the text starts with a header: length(1), then elements
+// id(1) length(1) data. In 7-bit text the letters after it start at the next multiple of 7 bits.
+function readUserData(result, buf, pos, type, firstOctet) {
+  if (pos >= buf.length) { result.error = 'PDU too short: no user data length'; return; }
+  const udl = buf[pos++];
+  result.userDataLength = udl;
+  const need = type === '7bit' ? Math.ceil(udl * 7 / 8) : udl;
+  const ud = buf.subarray(pos, pos + need);
+  if (ud.length < need) result.warning = `user data is cut off: ${need} bytes announced, ${ud.length} there`;
+  result.userDataHex = ud.toString('hex');
+  if ((firstOctet & 0x40) === 0 || !ud.length) { result.userData = decodeUserData(ud, udl, type); return; }
+
+  const head = 1 + ud[0];
+  for (let p = 1; p + 1 < head && p + 1 < ud.length; p += 2 + ud[p + 1]) {
+    const d = ud.subarray(p + 2, p + 2 + ud[p + 1]);
+    if (ud[p] === 0 && d.length === 3) result.part = `${d[2]} of ${d[1]} (reference ${d[0]})`;
+    if (ud[p] === 8 && d.length === 4) result.part = `${d[3]} of ${d[2]} (reference ${d.readUInt16BE(0)})`;
+  }
+  if (type === '7bit') {
+    const skip = Math.ceil(head * 8 / 7);
+    result.userData = decodeGSM7(ud, Math.max(0, udl - skip), skip * 7);
+  } else {
+    result.userData = decodeUserData(ud.subarray(head), udl - head, type);
+  }
+}
+
 function decodeDCS(dcs) {
   // General Data Coding Indication (3GPP TS 23.038)
   const group = (dcs >> 4) & 0x0F;
-  if (group <= 0x03) {
-    // General Data Coding Indication group 00xx
+  if (group <= 0x07) {
+    // General Data Coding Indication groups 00xx, and 01xx (message marked for deletion)
     const alphabet = (dcs >> 2) & 0x03;
     if (alphabet === 0) return { type: '7bit', name: 'GSM 7-bit' };
     if (alphabet === 1) return { type: '8bit', name: '8-bit data' };
     if (alphabet === 2) return { type: 'ucs2', name: 'UCS-2' };
     return { type: '7bit', name: 'GSM 7-bit (reserved)' };
   }
+  if (group === 0x0E) return { type: 'ucs2', name: 'UCS-2 (message waiting)' };
   if (group === 0x0F) {
     // Data coding/message class
     const alphabet = (dcs >> 2) & 0x01;
@@ -245,9 +259,9 @@ function decodeUserData(data, udl, encodingType) {
   if (encodingType === '7bit') {
     return decodeGSM7(data, udl, 0);
   } else if (encodingType === 'ucs2') {
-    const numBytes = udl; // UDL is in octets for UCS-2
-    return data.subarray(0, numBytes).swap16 ? data.subarray(0, numBytes).toString('utf16le') :
-      Buffer.from(data.subarray(0, numBytes)).toString('utf16le');
+    // UDL is in octets for UCS-2; the high byte comes first
+    const text = Buffer.from(data.subarray(0, Math.min(udl, data.length) & ~1));
+    return text.swap16().toString('utf16le');
   } else {
     // 8-bit binary
     return data.subarray(0, udl).toString('hex');
@@ -309,7 +323,7 @@ function scanPcapForSMS(filePath) {
           }
         }
       } catch (_) {
-        // not a valid PDU, skip
+        // silent-ok: these bytes only looked like the start of a PDU
       }
     }
   }
@@ -406,6 +420,19 @@ function selftest() {
   const bracketBuf = Buffer.from([0x1B, 0x1E]);
   const bracketText = decodeGSM7(bracketBuf, 2, 0);
   assert(bracketText === '[', `GSM7 "[": expected "[", got "${bracketText}"`);
+
+  // Test 13: parts of the format beyond plain 7-bit text. Head: no SMSC, DELIVER, sender 1234, time
+  const pdu = (first, dcs, udl, ud, sender) => decodeSMSPDU('00' + first + (sender || '04812143') + '00' + dcs + '20806291731408' + udl + ud);
+  const ucs = '041f04400438'; // three Cyrillic letters, high byte first
+  assert(pdu('04', '08', '06', ucs).userData === '\u041f\u0440\u0438', 'UCS-2 byte order');
+  assert(pdu('04', 'e0', '06', ucs).userData === '\u041f\u0440\u0438' && pdu('04', '48', '06', ucs).userData === '\u041f\u0440\u0438', 'UCS-2 in the coding groups 0xE0 and 0x48');
+  const part = pdu('44', '00', '09', '0500030c0201' + '9069'); // header of 6 bytes, 1 fill bit, "Hi"
+  assert(part.userData === 'Hi' && part.part === '1 of 2 (reference 12)', 'long message, 7-bit: ' + JSON.stringify(part));
+  assert(pdu('44', '08', '0c', '0500030c0202' + ucs).userData === '\u041f\u0440\u0438', 'long message, UCS-2');
+  assert(pdu('04', '00', '02', 'c834', '04d0c834').sender === 'Hi', 'sender written as text');
+  assert(decodeSMSPDU('000900048121430000' + '00000000000000' + '02c834').userData === 'Hi', 'submit with enhanced validity');
+  assert(decodeSMSPDU('0004048121430000').error, 'a cut-off PDU is an error');
+  assert(pdu('04', '00', '0a', 'c834').warning, 'cut-off text is reported');
 
   console.log(`\ngsm-sms-decode.js selftest: ${pass} passed, ${fail} failed`);
   if (fail === 0) console.log('SELFTEST OK');

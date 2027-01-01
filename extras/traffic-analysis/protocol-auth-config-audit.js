@@ -4,6 +4,17 @@
 const fs = require('fs');
 const path = require('path');
 
+// Where the lines of a section end: at "!" or at the next section
+const SECTION_START = /^\s*(?:line|interface|router|ip access-list|aaa|ntp|banner|crypto|policy-map|class-map|route-map|vlan|control-plane|end)\b|^\s*!/;
+
+// The password of a BGP neighbor stands on a line of its own, or on that of its peer group
+function bgpHasPassword(line, lines) {
+  const name = (line.match(/neighbor\s+(\S+)/i) || [])[1];
+  const about = (who, what) => lines.map(l => l.match(new RegExp('^\\s*neighbor\\s+' + who.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s+' + what, 'i'))).find(Boolean);
+  const group = about(name, 'peer-group\\s+(\\S+)');
+  return Boolean(about(name, '(?:password|ao)\\s') || (group && about(group[1], '(?:password|ao)\\s')));
+}
+
 const CHECKS = [
   {
     id: 'OSPF-MD5-WEAK',
@@ -26,26 +37,27 @@ const CHECKS = [
     desc: 'OSPF area without any authentication - any device on the segment can inject routes',
     negative: true,
     section: /^\s*router\s+ospf/i,
-    sectionEnd: /^\s*(router|interface|line|!)\s/,
+    sectionEnd: SECTION_START,
     searchLine: /authentication/i,
+    unlessAnywhere: /^\s*ip\s+ospf\s+authentication\b/i, // set on the interfaces instead of the area
   },
   {
     id: 'SNMPV3-NO-PRIV',
     severity: 'HIGH',
     desc: 'SNMPv3 user without privacy (encryption) - authentication credentials and data visible on wire',
-    patterns: [/snmp-server\s+user\s+\S+\s+\S+\s+v3\s+auth\s+(md5|sha)\s+\S+\s*$/i],
+    patterns: [/snmp-server\s+user\s+\S+\s+\S+\s+(remote\s+\S+\s+)?v3\b(?!.*\spriv\s)/i],
   },
   {
     id: 'SNMPV3-MD5-AUTH',
     severity: 'MEDIUM',
     desc: 'SNMPv3 authentication using MD5 - weak hash, upgrade to SHA',
-    patterns: [/snmp-server\s+user\s+\S+\s+\S+\s+v3\s+auth\s+md5\s+/i],
+    patterns: [/snmp-server\s+user\s+\S+\s+\S+\s+v3\s+(encrypted\s+)?auth\s+md5\s+/i],
   },
   {
     id: 'SNMPV3-DES-PRIV',
     severity: 'MEDIUM',
     desc: 'SNMPv3 privacy using DES - 56-bit key trivially breakable, upgrade to AES-128+',
-    patterns: [/snmp-server\s+user\s+\S+\s+\S+\s+v3\s+auth\s+\S+\s+\S+\s+priv\s+des\s+/i],
+    patterns: [/snmp-server\s+user\s+\S+\s+\S+\s+v3\s+(encrypted\s+)?auth\s+\S+\s+\S+\s+priv\s+des\s+/i],
   },
   {
     id: 'SNMPV2-COMMUNITY',
@@ -62,6 +74,7 @@ const CHECKS = [
       /digest.*md5/i,
       /sip.*auth.*md5/i,
     ],
+    antiPatterns: [/message-digest/i], // OSPF
   },
   {
     id: 'SIP-NO-TLS',
@@ -118,17 +131,19 @@ const CHECKS = [
     severity: 'HIGH',
     desc: 'BGP neighbor without TCP-MD5 or TCP-AO authentication - susceptible to session hijacking/reset',
     patterns: [/neighbor\s+[\d.]+\s+remote-as\s+/i],
-    antiPatterns: [/password/i],
     section: /^\s*router\s+bgp/i,
-    sectionEnd: /^\s*(router|interface|line|!)\s/,
+    exceptWhen: bgpHasPassword,
+    sectionEnd: SECTION_START,
   },
 ];
 
 function auditConfig(text, filePath) {
-  const lines = text.split('\n');
+  // Comments (! # ;) and settings that are switched off ("no ...") say nothing; a lone "!" ends a section
+  const lines = text.split(/\r?\n/).map(l => (/^\s*!\s*$/.test(l) ? '!' : /^\s*(?:[!#;]|no\s)/i.test(l) ? '' : l));
   const findings = [];
 
   for (const check of CHECKS) {
+    if (check.unlessAnywhere && lines.some(l => check.unlessAnywhere.test(l))) continue;
     if (check.negative && check.section) {
       let inSection = false, sectionStart = 0, found = false;
       for (let i = 0; i < lines.length; i++) {
@@ -161,7 +176,7 @@ function auditConfig(text, filePath) {
         if (!inSection) continue;
         if (check.antiPatterns && check.antiPatterns.some(ap => ap.test(lines[i]))) continue;
         for (const pat of check.patterns) {
-          if (pat.test(lines[i])) {
+          if (pat.test(lines[i]) && !(check.exceptWhen && check.exceptWhen(lines[i], lines))) {
             findings.push({ file: filePath, line: i + 1, rule: check.id, severity: check.severity, desc: check.desc, match: lines[i].trim().substring(0, 120) });
             break;
           }
@@ -243,6 +258,17 @@ function selftest() {
   else pass++;
 
   console.log(`SELFTEST: ${pass} passed, ${fail} failed`);
+  if (fail > 0) { console.log('SELFTEST FAILED'); process.exit(1); }
+  const bgp = 'router bgp 1\n neighbor 192.0.2.1 remote-as 2\n';
+  check('bgp-password', bgp + ' neighbor 192.0.2.1 password x\n', 'BGP-NO-MD5', false);
+  check('bgp-password-of-group', bgp + ' neighbor 192.0.2.1 peer-group G\n neighbor G password x\n', 'BGP-NO-MD5', false);
+  check('bgp-other-has-password', bgp + ' neighbor 192.0.2.11 password x\n', 'BGP-NO-MD5', true);
+  check('ospf-key-is-not-sip', ' ip ospf message-digest-key 1 md5 x', 'SIP-DIGEST-MD5', false);
+  check('ospf-on-interface', 'interface G0\n ip ospf authentication message-digest\nrouter ospf 1\n network 10.0.0.0 0.0.0.255 area 0\n', 'OSPF-NO-AUTH', false);
+  check('ospf-none', 'router ospf 1\n network 10.0.0.0 0.0.0.255 area 0\n!\naaa authentication login default local\n', 'OSPF-NO-AUTH', true);
+  check('snmpv3-access-list', 'snmp-server user u g v3 auth sha pw access 10', 'SNMPV3-NO-PRIV', true);
+  check('snmpv3-no-auth', 'snmp-server user u g v3', 'SNMPV3-NO-PRIV', true);
+  check('comment', '! snmp-server community public RO\nno snmp-server community x', 'SNMPV2-COMMUNITY', false);
   if (fail > 0) { console.log('SELFTEST FAILED'); process.exit(1); }
   console.log('SELFTEST OK');
 }

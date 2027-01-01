@@ -66,16 +66,17 @@ function parseFlagBits(input) {
 // ---------------------------------------------------------------------------
 // column aliasing: map a header name to a canonical field.
 const ALIASES = {
+  'id.orig_h': 'saddr', 'id.resp_h': 'daddr', 'id.orig_p': 'sport', 'id.resp_p': 'dport',
   saddr: 'saddr', src_ip: 'saddr', srcip: 'saddr', src_addr: 'saddr', sa: 'saddr', srcaddr: 'saddr', sip: 'saddr',
   daddr: 'daddr', dst_ip: 'daddr', dstip: 'daddr', dst_addr: 'daddr', da: 'daddr', dstaddr: 'daddr', dip: 'daddr',
   sport: 'sport', src_port: 'sport', srcport: 'sport', sp: 'sport',
   dport: 'dport', dst_port: 'dport', dstport: 'dport', dp: 'dport',
-  proto: 'proto', protocol: 'proto', pr: 'proto', ip_proto: 'proto',
-  start: 'start', stime: 'start', start_time: 'start', first: 'start', starttime: 'start',
-  end: 'end', etime: 'end', end_time: 'end', last: 'end', endtime: 'end',
-  packets: 'packets', pkts: 'packets', pkt: 'packets', packet: 'packets',
-  bytes: 'bytes', octets: 'bytes', byte: 'bytes', octet: 'bytes',
-  flags: 'flags', tcp_flags: 'flags', tcpflags: 'flags', flag: 'flags', fl: 'flags',
+  proto: 'proto', protocol: 'proto', pr: 'proto', pro: 'proto', ip_proto: 'proto',
+  start: 'start', stime: 'start', ts: 'start', start_time: 'start', first: 'start', starttime: 'start',
+  end: 'end', etime: 'end', te: 'end', end_time: 'end', last: 'end', endtime: 'end',
+  packets: 'packets', pkts: 'packets', ipkt: 'packets', pkt: 'packets', packet: 'packets',
+  bytes: 'bytes', octets: 'bytes', ibyt: 'bytes', byte: 'bytes', octet: 'bytes',
+  flags: 'flags', flg: 'flags', tcp_flags: 'flags', tcpflags: 'flags', flag: 'flags', fl: 'flags',
 };
 
 const PROTO_NAMES = { 1: 'icmp', 2: 'igmp', 6: 'tcp', 17: 'udp', 58: 'icmp6', 132: 'sctp' };
@@ -102,7 +103,10 @@ function parseTime(v) {
   if (v === null || v === undefined || v === '') return null;
   const s = String(v).trim();
   if (/^\d+(\.\d+)?$/.test(s)) { let n = parseFloat(s); if (n > 1e12) n = n / 1000; return n; }
-  const t = Date.parse(s);
+  // SiLK writes 2024/01/15T08:00:00, nfdump 2024-01-15 08:00:00; both without a zone, read as UTC
+  let iso = s.replace(/^(\d{4})\/(\d{1,2})\/(\d{1,2})/, '$1-$2-$3').replace(' ', 'T');
+  if (iso.includes('T') && !/([zZ]|[+-]\d{2}:?\d{2})$/.test(iso)) iso += 'Z';
+  const t = Date.parse(iso);
   return Number.isNaN(t) ? null : t / 1000;
 }
 
@@ -112,9 +116,11 @@ function parseTime(v) {
 function parseTSV(text) {
   const lines = String(text).split(/\r?\n/).filter((l) => l.length > 0);
   if (!lines.length) return [];
-  const delim = lines[0].includes('\t') ? '\t' : /\s+/;
+  // tab; | as rwcut of SiLK writes it; comma as nfdump -o csv does; else runs of spaces
+  const delim = lines[0].includes('\t') ? '\t' : lines[0].includes('|') ? '|' : lines[0].includes(',') ? ',' : /\s+/;
   const header = lines[0].split(delim).map((h) => h.trim().toLowerCase());
   const field = header.map((h) => ALIASES[h] || null);
+  if (!field.includes('saddr') && !field.includes('daddr')) throw new Error('no address column in the header line: ' + lines[0].slice(0, 100));
   const rows = [];
   for (let i = 1; i < lines.length; i++) {
     const cols = lines[i].split(delim);
@@ -193,7 +199,7 @@ function buildSessions(records, gapSec) {
     let cur = null;
     const open = (f) => ({
       key, proto: f.proto, client, server, flows: [],
-      startMin: null, endMax: null, terminated: false,
+      startMin: null, endMax: null, terminated: false, closedAt: null,
       c2sPackets: 0, c2sBytes: 0, s2cPackets: 0, s2cBytes: 0,
     });
     const add = (s, f) => {
@@ -205,13 +211,17 @@ function buildSessions(records, gapSec) {
       const forward = sameEp(client, f.saddr, f.sport); // source is the client
       if (forward) { s.c2sPackets += f.packets; s.c2sBytes += f.bytes; }
       else { s.s2cPackets += f.packets; s.s2cBytes += f.bytes; }
-      if (isTcp && (f.flagBits & FIN || f.flagBits & RST)) s.terminated = true;
+      if (isTcp && (f.flagBits & FIN || f.flagBits & RST)) {
+        s.terminated = true;
+        if (s.closedAt == null || fe > s.closedAt) s.closedAt = fe;
+      }
     };
     for (const f of flows) {
       const fs = f.start == null ? 0 : f.start;
       if (cur) {
         const gapOk = (fs - cur.endMax) <= gapSec;
-        if (!gapOk || cur.terminated) { sessions.push(cur); cur = null; }
+        // The two directions are separate records that both carry the FIN: only what starts AFTER the close is new
+        if (!gapOk || (cur.terminated && fs > cur.closedAt)) { sessions.push(cur); cur = null; }
       }
       if (!cur) cur = open(f);
       add(cur, f);
@@ -523,6 +533,21 @@ function selftest() {
   eq(parseTSV('').length, 0, '24c: parseTSV("") -> 0 records');
 
   if (fails.length) { console.error('SELFTEST FAIL:\n  - ' + fails.join('\n  - ')); process.exit(1); }
+  // Both directions of one TCP connection, each with FIN, are one session; a later one on the same ports is another
+  {
+    const h = 'saddr\tdaddr\tsport\tdport\tproto\tstart\tend\tpackets\tbytes\tflags\n';
+    const a = '10.0.0.5\t192.0.2.1\t40000\t443\t6\t100\t110\t10\t1000\tFS PA\n', b = '192.0.2.1\t10.0.0.5\t443\t40000\t6\t100.1\t110\t12\t9000\tFS PA\n';
+    const one = analyze(h + a + b, {}).sessions;
+    ok(one.length === 1 && one[0].c2sBytes === 1000 && one[0].s2cBytes === 9000, 'two directions, one session');
+    eq(analyze(h + a + b + a.replace('100\t110', '115\t120'), {}).sessions.length, 2, 'ports used again after the close');
+    const silk = analyze('sIP|dIP|sPort|dPort|pro|packets|bytes|flags|sTime|duration|eTime|\n10.0.0.5|192.0.2.1|40000|443|6|1|40|S|2024/01/15T08:00:00.000|1.0|2024/01/15T08:00:01.000|\n', {}).sessions;
+    ok(silk.length === 1 && silk[0].startMin === 1705305600 && silk[0].duration === 1, 'rwcut output');
+    const nf = analyze('ts,te,sa,da,sp,dp,pr,flg,ipkt,ibyt\n2024-01-15 08:00:00,2024-01-15 08:00:01,10.0.0.5,192.0.2.1,40000,443,TCP,....S.,1,40\n', {}).sessions;
+    ok(nf.length === 1 && nf[0].startMin === 1705305600 && nf[0].c2sBytes === 40, 'nfdump CSV');
+    let refused = false; try { analyze('foo\tbar\n1\t2\n', {}); } catch (e) { refused = true; }
+    ok(refused, 'a table without address column is an error');
+    if (fails.length) { console.error('SELFTEST FAILED: ' + fails.join('; ')); process.exit(1); }
+  }
   console.log('SELFTEST OK (' + n + ' assertions; reassembly, direction-aware grouping, TCP FIN/RST ' +
     'termination, aliases, time parsing, anomalies, renderers)');
 }
@@ -556,7 +581,9 @@ function main() {
   let text;
   try { text = readInput(file); } catch (e) { console.error('error reading input: ' + e.message); process.exit(2); }
 
-  const { sessions, summary } = analyze(text, { gap });
+  let result;
+  try { result = analyze(text, { gap }); } catch (e) { console.error('NOT ANALYZED: ' + e.message); process.exit(2); }
+  const { sessions, summary } = result;
   const shown = flags.anomaly ? sessions.filter((s) => s.anomalies.length) : sessions;
 
   if (flags.json) {

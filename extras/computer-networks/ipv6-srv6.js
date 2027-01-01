@@ -231,6 +231,10 @@ function selftest() {
 
   console.log(pass + '/' + (pass + fail) + ' checks passed');
   if (fail) { console.log('SELFTEST FAILED'); process.exit(1); }
+  for (const bad of [['no-such-file.pcap'], ['analyse', 'x']]) {
+    const r = require('child_process').spawnSync(process.execPath, [__filename, ...bad], { encoding: 'utf8', input: '' });
+    if (r.status !== 2) { console.log(`FAIL ${bad.join(' ')} -> exit ${r.status}`); process.exit(1); }
+  }
   console.log('SELFTEST OK');
 }
 
@@ -247,7 +251,7 @@ function main() {
   if (args[0] === 'analyze') {
     try { console.log(JSON.stringify(analyze(fs.readFileSync(args[1])), null, 2)); }
     catch (e) { console.error('error: ' + e.message); process.exit(1); }
-  }
+  } else { console.error(`unknown command: ${args[0]} (use: analyze <capture.pcap>)`); process.exit(2); }
 }
 if (require.main === module) main();
 module.exports = { parseCapture, analyze, parseIp6, buildClassicPcap };

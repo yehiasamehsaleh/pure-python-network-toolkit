@@ -4,19 +4,23 @@
 const fs = require('fs');
 const path = require('path');
 
+// Where the lines of a section end: at "!" or at the next section
+const SECTION_START = /^\s*(?:line|interface|router|ip access-list|aaa|ntp|banner|crypto|policy-map|class-map|route-map|vlan|control-plane|end)\b|^\s*!/;
+
 const CHECKS = [
   {
     id: 'CISCO-TYPE0-PASS',
     severity: 'CRITICAL',
     desc: 'Plaintext password (type 0) in configuration - immediately visible to anyone with config access',
-    pattern: /^\s*(enable\s+password|password|username\s+\S+\s+password)\s+(?!0\s|7\s|5\s|8\s|9\s)(\S+)/,
+    // "password 0 x" says plain text itself; 4 to 9 are encrypted or hashed forms
+    pattern: /^\s*(enable\s+password(\s+level\s+\d+)?|password|username\s+\S+(\s+privilege\s+\d+)?\s+password)\s+(?:0\s+)?(?![0-9]\s|level\s|encryption\s)(\S+)/,
     exclude: /^\s*!/,
   },
   {
     id: 'CISCO-TYPE7-PASS',
     severity: 'HIGH',
     desc: 'Type 7 (Vigenere) password - trivially reversible, upgrade to type 8/9 or use secret',
-    pattern: /^\s*(enable\s+password\s+7|password\s+7|username\s+\S+\s+password\s+7)\s+/,
+    pattern: /^\s*(enable\s+password(\s+level\s+\d+)?|password|username\s+\S+(\s+privilege\s+\d+)?\s+password)\s+7\s+/,
   },
   {
     id: 'CISCO-NO-SVC-ENCRYPT',
@@ -29,13 +33,13 @@ const CHECKS = [
     id: 'CISCO-SNMP-COMMUNITY-RW',
     severity: 'CRITICAL',
     desc: 'SNMP community string with RW access - full device control via SNMPv2c',
-    pattern: /^\s*snmp-server\s+community\s+\S+\s+(RW|rw)/,
+    pattern: /^\s*snmp-server\s+community\s+\S+(\s+view\s+\S+)?\s+RW\b/i,
   },
   {
     id: 'CISCO-SNMP-COMMUNITY-RO',
     severity: 'MEDIUM',
     desc: 'SNMPv2c community string (read-only) - credentials sent in cleartext, upgrade to SNMPv3',
-    pattern: /^\s*snmp-server\s+community\s+\S+\s+(RO|ro)/,
+    pattern: /^\s*snmp-server\s+community\s+\S+(\s+view\s+\S+)?\s+RO\b/i,
   },
   {
     id: 'CISCO-SNMP-DEFAULT',
@@ -49,7 +53,7 @@ const CHECKS = [
     desc: 'VTY lines without access-class - remote management open to any source',
     negative: true,
     section: /^\s*line\s+vty/,
-    sectionEnd: /^\s*line\s|^\s*!/,
+    sectionEnd: SECTION_START,
     searchLine: /^\s*access-class\s+/,
   },
   {
@@ -57,8 +61,8 @@ const CHECKS = [
     severity: 'HIGH',
     desc: 'VTY allows telnet (transport input telnet or "all") - credentials sent in cleartext',
     section: /^\s*line\s+vty/,
-    sectionEnd: /^\s*line\s|^\s*!/,
-    pattern: /^\s*transport\s+input\s+(telnet|all)\b/,
+    sectionEnd: SECTION_START,
+    pattern: /^\s*transport\s+input\s+(?:\S+\s+)*(telnet|all)\b/,
   },
   {
     id: 'CISCO-HTTP-SERVER',
@@ -78,7 +82,7 @@ const CHECKS = [
     id: 'CISCO-OSPF-CLEARTEXT',
     severity: 'HIGH',
     desc: 'OSPF authentication in cleartext mode - routing protocol credentials visible on the wire',
-    pattern: /^\s*ip\s+ospf\s+authentication\s*$/,
+    pattern: /^\s*(ip\s+ospf|area\s+\S+)\s+authentication\s*$/,
   },
   {
     id: 'CISCO-EIGRP-NO-AUTH',
@@ -88,6 +92,8 @@ const CHECKS = [
     sectionEnd: /^\s*(router|interface|line|!)\b/,
     negative: true,
     searchLine: /authentication/i,
+    // classic EIGRP is authenticated on the interfaces
+    unlessAnywhere: /^\s*ip(v6)?\s+authentication\s+mode\s+eigrp\s/,
   },
   {
     id: 'CISCO-CDP-ENABLED',
@@ -101,7 +107,7 @@ const CHECKS = [
     severity: 'HIGH',
     desc: 'Console line without login/password - physical access grants immediate privileged entry',
     section: /^\s*line\s+con/,
-    sectionEnd: /^\s*line\s|^\s*!/,
+    sectionEnd: SECTION_START,
     pattern: /^\s*no\s+login\b/,
   },
 ];
@@ -111,6 +117,7 @@ function auditConfig(text, filePath) {
   const findings = [];
 
   for (const check of CHECKS) {
+    if (check.unlessAnywhere && lines.some(l => check.unlessAnywhere.test(l))) continue;
     if (check.negative && !check.section) {
       const found = lines.some(l => check.searchLine.test(l));
       if (!found) {
@@ -251,6 +258,21 @@ function selftest() {
   // VTY telnet
   check('vty-telnet', 'line vty 0 4\n transport input telnet\n!', 'CISCO-VTY-TELNET', true);
   check('vty-ssh', 'line vty 0 4\n transport input ssh\n!', 'CISCO-VTY-TELNET', false);
+
+  // Other ways to write the same setting
+  const bob = 'username bob privilege 15 password ';
+  check('type0-marked', 'username bob password 0 cisco', 'CISCO-TYPE0-PASS', true);
+  check('type0-privilege', bob + '0 cisco', 'CISCO-TYPE0-PASS', true);
+  check('type6-encrypted', bob + '6 Ab_Cd', 'CISCO-TYPE0-PASS', false);
+  check('type7-is-not-type0', bob + '7 0822455D0A16', 'CISCO-TYPE0-PASS', false);
+  check('type7-privilege', bob + '7 0822455D0A16', 'CISCO-TYPE7-PASS', true);
+  check('key-setting', 'password encryption aes', 'CISCO-TYPE0-PASS', false);
+  check('snmp-view', 'snmp-server community x9 view V RW', 'CISCO-SNMP-COMMUNITY-RW', true);
+  check('vty-ssh-telnet', 'line vty 0 4\n transport input ssh telnet\n!', 'CISCO-VTY-TELNET', true);
+  check('telnet-elsewhere', 'line vty 0 4\n transport input ssh\ninterface Gi0/0\n transport input telnet', 'CISCO-VTY-TELNET', false);
+  check('ospf-area', 'router ospf 1\n area 0 authentication\n', 'CISCO-OSPF-CLEARTEXT', true);
+  check('ospf-area-md5', 'router ospf 1\n area 0 authentication message-digest\n', 'CISCO-OSPF-CLEARTEXT', false);
+  check('eigrp-on-interface', 'interface Gi0/0\n ip authentication mode eigrp 1 md5\nrouter eigrp 1\n network 10.0.0.0\n', 'CISCO-EIGRP-NO-AUTH', false);
 
   // VTY no ACL
   check('vty-no-acl', 'line vty 0 4\n transport input ssh\n!', 'CISCO-VTY-NO-ACL', true);

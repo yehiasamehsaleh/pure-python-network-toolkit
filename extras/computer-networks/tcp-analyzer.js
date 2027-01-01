@@ -25,6 +25,7 @@
 // ------------------------- seq/ack tracer -------------------------
 // events: array of {type, from?, bytes?}; type in syn|synack|ack|data|fin.
 // endpoints 'C' (client) and 'S' (server). Returns the segment list.
+const wrap = (n) => n % 2 ** 32; // sequence numbers are 32 bits wide and start again at 0
 function seqtrace(cISN, sISN, events) {
   const ep = {
     C: { seq: cISN, rcvNext: null },
@@ -35,13 +36,13 @@ function seqtrace(cISN, sISN, events) {
   for (const e of events) {
     if (e.type === 'syn') {               // client -> server
       const seg = { from: 'C', to: 'S', flags: ['SYN'], seq: ep.C.seq };
-      ep.S.rcvNext = ep.C.seq + 1;        // SYN consumes 1
-      ep.C.seq += 1;
+      ep.S.rcvNext = wrap(ep.C.seq + 1);       // SYN consumes 1
+      ep.C.seq = wrap(ep.C.seq + 1);
       out.push(seg);
     } else if (e.type === 'synack') {     // server -> client
       const seg = { from: 'S', to: 'C', flags: ['SYN', 'ACK'], seq: ep.S.seq, ack: ep.S.rcvNext };
-      ep.C.rcvNext = ep.S.seq + 1;
-      ep.S.seq += 1;
+      ep.C.rcvNext = wrap(ep.S.seq + 1);
+      ep.S.seq = wrap(ep.S.seq + 1);
       out.push(seg);
     } else if (e.type === 'ack') {        // pure ack from e.from
       const s = e.from || 'C';
@@ -49,14 +50,14 @@ function seqtrace(cISN, sISN, events) {
     } else if (e.type === 'data') {       // data from e.from, e.bytes bytes
       const s = e.from;
       const seg = { from: s, to: other(s), flags: ['ACK'], seq: ep[s].seq, ack: ep[s].rcvNext, len: e.bytes };
-      ep[other(s)].rcvNext += e.bytes;
-      ep[s].seq += e.bytes;
+      ep[other(s)].rcvNext = wrap(ep[other(s)].rcvNext + e.bytes);
+      ep[s].seq = wrap(ep[s].seq + e.bytes);
       out.push(seg);
     } else if (e.type === 'fin') {        // FIN from e.from
       const s = e.from;
       const seg = { from: s, to: other(s), flags: ['FIN', 'ACK'], seq: ep[s].seq, ack: ep[s].rcvNext };
-      ep[other(s)].rcvNext += 1;          // FIN consumes 1
-      ep[s].seq += 1;
+      ep[other(s)].rcvNext = wrap(ep[other(s)].rcvNext + 1);         // FIN consumes 1
+      ep[s].seq = wrap(ep[s].seq + 1);
       out.push(seg);
     } else throw new Error('unknown event type: ' + e.type);
   }
@@ -70,7 +71,7 @@ function segmentize(startSeq, totalBytes, mss) {
   while (remaining > 0) {
     const len = Math.min(mss, remaining);
     segs.push({ seq, len });
-    seq += len; remaining -= len;
+    seq = wrap(seq + len); remaining -= len;
   }
   return segs;
 }
@@ -198,6 +199,7 @@ function selftest() {
   ok('Tahoe after 3dup@8: cwnd=1', tahoe[1].cwnd === 1);
   ok('Tahoe differs from Reno on 3dup', tahoe[1].cwnd !== after27[1].cwnd);
 
+  { const w = seqtrace(2 ** 32 - 1, 2 ** 32 - 100, [{ type: 'syn' }, { type: 'synack' }, { type: 'data', from: 'C', bytes: 500 }]); ok('sequence numbers wrap at 2^32', w[1].ack === 0 && w[2].seq === 0 && w[2].ack === 2 ** 32 - 99); }
   console.log(pass + '/' + (pass + fail) + ' checks passed');
   if (fail) { console.log('SELFTEST FAILED'); process.exit(1); }
   console.log('SELFTEST OK');

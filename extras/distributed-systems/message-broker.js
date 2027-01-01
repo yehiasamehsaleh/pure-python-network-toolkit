@@ -74,14 +74,20 @@ class MessageBroker {
   // deliver entry to ONE member of group g (round-robin), record it inflight pending-ack.
   _deliver(g, entry, redelivery, forceMemberIdx) {
     const live = this._liveMembers(g);
-    if (live.length === 0) return;                 // no live member: nothing to deliver to now
+    if (live.length === 0) {                       // no live member: a message that was delivered before stays due
+      if (redelivery) this.inflight.push({ id: ++this._msgId, key: this._key(g.subject, g.group), seq: entry.seq, data: entry.data, memberIdx: -1, deadline: this.now, acked: false });
+      return;
+    }
     let chosen;
     if (forceMemberIdx != null) chosen = g.members[forceMemberIdx].handler ? { m: g.members[forceMemberIdx], i: forceMemberIdx } : live[0];
     else { chosen = live[g.rr % live.length]; g.rr++; }
     const rec = { id: ++this._msgId, key: this._key(g.subject, g.group), seq: entry.seq, data: entry.data, memberIdx: chosen.i, deadline: this.now + g.ackWait, acked: false };
     this.inflight.push(rec);
     this.deliveries.push({ seq: entry.seq, key: rec.key, memberIdx: chosen.i, redelivery });
-    const msg = { seq: entry.seq, redelivered: redelivery, ack: () => { rec.acked = true; } };
+    const msg = { seq: entry.seq, redelivered: redelivery, ack: () => {               // also a late ack for the first delivery settles the message for the group
+      rec.acked = true;
+      for (const r of this.inflight) if (r.key === rec.key && r.seq === rec.seq) r.acked = true;
+    } };
     chosen.m.handler(entry.data, msg);
   }
 
@@ -174,6 +180,16 @@ function selftest() {
 
   // guard.
   ok('rejects non-function handler', (() => { try { new MessageBroker().subscribe('t', 'g', 42); return false; } catch { return true; } })());
+
+  {
+    const b = new MessageBroker(), got = [], held = [];
+    const leave = b.subscribe('t', 'g', (d, m) => held.push(m), { ackWait: 10 });
+    b.publish('t', 'x'); leave(); b.tick(20);
+    b.subscribe('t', 'g', (d, m) => { got.push(d); }, { ackWait: 10 }); b.tick(1);
+    ok('an unacked message waits for the next member of the group', got.join() === 'x');
+    held[0].ack(); b.tick(50);
+    ok('a late ack of the first delivery settles it', got.length === 1 && b.pendingCount() === 0);
+  }
 
   if (fails.length) { console.error(`SELFTEST FAIL (${fails.length} of ${pass + fails.length}):`); for (const f of fails) console.error('  - ' + f); return 1; }
   console.log(`SELFTEST OK: ${pass} assertions (fan-out across groups, load-balance within a group with no overlap, at-least-once redelivery that STOPS on ack - both classes, durable replay vs non-durable late subscriber, handler guard).`);

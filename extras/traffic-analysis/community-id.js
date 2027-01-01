@@ -20,8 +20,11 @@
  * Exit: 0 ok, 2 usage error.
  */
 const crypto = require('crypto');
+const net = require('net');
 
 function ipToBytes(ip) {
+  ip = String(ip).replace(/%.*$/, '');                     // fe80::1%eth0: the interface is not part of the address
+  if (!net.isIP(ip)) throw new Error('bad IP address: ' + ip);
   if (ip.includes(':')) {
     // handle an embedded IPv4 tail (e.g. ::ffff:192.168.0.1) by converting the dotted quad to 2 hextets
     const mapped = ip.match(/^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/);
@@ -46,6 +49,7 @@ function ipToBytes(ip) {
 }
 
 const PROTO_NUM = { icmp: 1, igmp: 2, tcp: 6, udp: 17, icmp6: 58, 'ipv6-icmp': 58, sctp: 132 };
+const PORT_PROTOS = new Set([1, 6, 17, 58, 132]);
 // ICMPv4 type -> counterpart (echo req/reply, ts, info, addrmask, router). v6 handled separately.
 // canonical Community ID ICMP counterpart maps (corelight/pycommunityid). Only these types are
 // treated as two-way (request<->reply); every other type is one-way (ports = type,code; no swap).
@@ -63,6 +67,7 @@ function communityId(proto, saddr, sport, daddr, dport, seed) {
   seed = seed || 0;
   if (proto !== 1 && proto !== 58 && !(sport >= 0 && sport <= 65535 && dport >= 0 && dport <= 65535)) throw new Error('port out of range 0-65535');
   const a1b0 = ipToBytes(saddr), a2b0 = ipToBytes(daddr);
+  if (a1b0.length !== a2b0.length) throw new Error('one address is IPv4 and the other IPv6');
   let p1 = sport >>> 0, p2 = dport >>> 0, oneWay = false;
   if (proto === 1 || proto === 58) { const r = icmpPorts(proto, sport, dport); p1 = r.p1; p2 = r.p2; oneWay = r.oneWay; }
   // order endpoints (unless one-way): smaller (addr,port) first
@@ -70,15 +75,16 @@ function communityId(proto, saddr, sport, daddr, dport, seed) {
   const addrcmp = Buffer.compare(a1b0, a2b0);
   const ordered = addrcmp < 0 || (addrcmp === 0 && p1 <= p2);
   if (!oneWay && !ordered) { a1 = a2b0; a2 = a1b0; q1 = p2; q2 = p1; }
-  const buf = Buffer.alloc(2 + a1.length + a2.length + 1 + 1 + 2 + 2);
+  // protocols without ports (GRE, ESP, OSPF, IGMP ...) are hashed without the four port bytes
+  const hasPorts = PORT_PROTOS.has(proto);
+  const buf = Buffer.alloc(2 + a1.length + a2.length + 1 + 1 + (hasPorts ? 4 : 0));
   let o = 0;
   buf.writeUInt16BE(seed & 0xffff, o); o += 2;
   a1.copy(buf, o); o += a1.length;
   a2.copy(buf, o); o += a2.length;
   buf.writeUInt8(proto & 0xff, o); o += 1;
   buf.writeUInt8(0, o); o += 1; // padding
-  buf.writeUInt16BE(q1 & 0xffff, o); o += 2;
-  buf.writeUInt16BE(q2 & 0xffff, o); o += 2;
+  if (hasPorts) { buf.writeUInt16BE(q1 & 0xffff, o); buf.writeUInt16BE(q2 & 0xffff, o + 2); }
   const digest = crypto.createHash('sha1').update(buf).digest();
   return '1:' + digest.toString('base64');
 }
@@ -115,6 +121,13 @@ function selftest() {
   ok(threwp, 'port > 65535 rejected');
   // format
   ok(/^1:[A-Za-z0-9+/]{27}=$/.test(communityId(6, '10.0.0.1', 1, '10.0.0.2', 2)), 'format 1:<b64 sha1>');
+  // GRE has no ports: SHA-1 over seed, addresses, protocol and padding only
+  const gre = crypto.createHash('sha1').update(Buffer.from('0000' + '0a000001' + '0a000002' + '2f00', 'hex')).digest('base64');
+  ok(communityId(47, '10.0.0.2', 0, '10.0.0.1', 0) === '1:' + gre, 'protocol without ports is hashed without port bytes');
+  for (const [a, b] of [['1:2:3', '2001:db8::1'], ['1:2:3:4:5:6:7:8:9', '2001:db8::1'], ['2001:db8::zz', '2001:db8::1'], ['1..2.3', '1.1.1.1'], ['1.2.3.4', '2001:db8::1']]) {
+    let refused = false; try { communityId(6, a, 1, b, 2); } catch (e) { refused = true; }
+    ok(refused, 'refused: ' + a + ' with ' + b);
+  }
   // bad IP throws
   let threw = false; try { communityId(6, '999.1.1.1', 1, '1.1.1.1', 2); } catch { threw = true; }
   ok(threw, 'bad IPv4 throws');

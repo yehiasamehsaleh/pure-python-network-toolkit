@@ -16,7 +16,7 @@ Input: DNS query log. Supported:
   python3 dns-exfil-detect.py --csv dns.csv [--min-queries 20] [--score 0.6]
   python3 dns-exfil-detect.py --selftest
 """
-import sys, math, collections
+import sys, math, collections, csv
 
 PUBLIC_SUFFIX_2 = {'co.uk', 'com.au', 'co.jp', 'org.uk', 'gov.uk', 'ac.uk', 'com.br', 'co.in'}
 
@@ -148,30 +148,67 @@ def selftest():
     # 2-tuple rows still work (backward compat for existing callers)
     ok(any(h['parent'] == 'badsite.test' for h in analyze(tun, min_q=20, thr=0.6)), 'analyze: 2-column rows still work')
     print('')
+    import subprocess
+    for bad in (['no-such-file'], ['--no-such-option', '1']):
+        r = subprocess.run([sys.executable, __file__, *bad], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode != 2 or 'NOT ANALYZED' not in r.stderr:
+            e += 1; print('FAIL wrong call %r -> exit %s' % (bad, r.returncode))
+    r = subprocess.run([sys.executable, __file__, *['--score', '1']], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode != 2:
+        e += 1; print('FAIL empty input -> exit %s' % r.returncode)
     print('SELFTEST OK' if e == 0 else 'SELFTEST FAILED (%d errors)' % e)
     sys.exit(0 if e == 0 else 1)
 
 def read_rows(a):
-    rows = []
+    rows, seen = [], 0
     if '--csv' in a:
-        with open(a[a.index('--csv')+1]) as fh:
-            for line in fh:
-                p = [x.strip() for x in line.split(',')]
-                if len(p) < 3 or p[0].lower() in ('timestamp','ts','time'): continue
+        with open(a[a.index('--csv')+1], encoding='utf-8-sig', errors='replace', newline='') as fh:
+            for cells in csv.reader(fh):   # a cell may be in quotes
+                p = [x.strip() for x in cells]
+                if not any(p) or p[0].lower() in ('timestamp','ts','time'): continue
+                seen += 1
+                if len(p) < 3: continue
                 rows.append((p[2], p[3] if len(p) > 3 else 'A', p[4] if len(p) > 4 else None))
     else:
-        fh = open(a[a.index('--names')+1]) if '--names' in a else sys.stdin
+        fh = open(a[a.index('--names')+1], encoding='utf-8-sig', errors='replace') if '--names' in a else sys.stdin
         for line in fh:
             line = line.strip()
             if not line: continue
+            seen += 1
             parts = line.split()
             rows.append((parts[0], parts[1] if len(parts) > 1 else 'A', parts[2] if len(parts) > 2 else None))
+    _account('DNS records', seen, len(rows))
     return rows
+
+def _check_args(a, valued, switches=()):
+    """A wrong call or an empty input must not read as "nothing found": exit 2."""
+    i = 0
+    while i < len(a):
+        if a[i] in valued:
+            if i + 1 >= len(a):
+                sys.exit('%s needs a value' % a[i])
+            i += 2
+        elif a[i] in switches:
+            i += 1
+        else:
+            print('NOT ANALYZED: unknown argument %r (known: %s; or data on stdin)' % (a[i], ', '.join([*valued, *switches])), file=sys.stderr)
+            sys.exit(2)
+
+
+def _account(kind, seen, used):
+    """Report lines that were not understood; exit 2 when none was."""
+    if used < seen:
+        print('%d of %d %s could not be read as such and were left out' % (seen - used, seen, kind), file=sys.stderr)
+    if not used:
+        print('NOT ANALYZED: no usable input', file=sys.stderr)
+        sys.exit(2)
+
 
 def main():
     a = sys.argv[1:]
     if not a or '--selftest' in a:
         return selftest()
+    _check_args(a, ('--csv', '--names', '--min-queries', '--score'), ())
     min_q = int(a[a.index('--min-queries')+1]) if '--min-queries' in a else 20
     thr = float(a[a.index('--score')+1]) if '--score' in a else 0.6
     hits = analyze(read_rows(a), min_q, thr)

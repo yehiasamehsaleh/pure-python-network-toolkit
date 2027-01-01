@@ -26,7 +26,7 @@ function v4ToInt(ip) {
   const p = ip.split('.');
   if (p.length !== 4) throw new Error('bad IPv4: ' + ip);
   let n = 0;
-  for (const o of p) { const b = Number(o); if (!(b >= 0 && b <= 255)) throw new Error('bad octet: ' + ip); n = (n * 256) + b; }
+  for (const o of p) { const b = Number(o); if (!/^\d{1,3}$/.test(o) || b > 255) throw new Error('bad octet: ' + ip); n = (n * 256) + b; }
   return n >>> 0;
 }
 function v4ToStr(n) { return [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.'); }
@@ -35,7 +35,7 @@ function v4Mask(prefix) { return prefix === 0 ? 0 : (0xFFFFFFFF << (32 - prefix)
 function subnetV4(cidr) {
   const [ip, pfxS] = cidr.split('/');
   const prefix = Number(pfxS);
-  if (!(prefix >= 0 && prefix <= 32)) throw new Error('bad prefix: ' + cidr);
+  if (!/^\d{1,2}$/.test(String(pfxS)) || prefix > 32) throw new Error('bad prefix: ' + cidr);
   const n = v4ToInt(ip);
   const mask = v4Mask(prefix);
   const network = (n & mask) >>> 0;
@@ -72,28 +72,30 @@ function vlsm(baseIp, subnets) {
     const size = Math.pow(2, 32 - s.prefix);
     // align cursor up to a multiple of the block size
     if (cursor % size !== 0) cursor = cursor + (size - (cursor % size));
+    if (cursor + size > 2 ** 32) throw new Error('vlsm: no address space left after ' + baseIp + ' for "' + s.name + '"');
     const info = subnetV4(v4ToStr(cursor) + '/' + s.prefix);
     out.push({ name: s.name, ifaces: s.ifaces, prefix: s.prefix, ...info });
-    cursor = (cursor + size) >>> 0;
+    cursor += size;
   }
   return out;
 }
 
 // ------------------------- IPv6 helpers -------------------------
-function v6ToBig(ip) {
-  let [head, tail] = ip.split('::');
-  if (tail === undefined) {
-    const parts = head.split(':');
-    if (parts.length !== 8) throw new Error('bad IPv6 (need 8 groups or ::): ' + ip);
-    return parts.reduce((a, p) => (a << 16n) + BigInt(parseInt(p || '0', 16)), 0n);
-  }
-  const h = head === '' ? [] : head.split(':');
-  const t = tail === '' ? [] : tail.split(':');
-  const missing = 8 - h.length - t.length;
-  if (missing < 0) throw new Error('bad IPv6: ' + ip);
-  const full = h.concat(Array(missing).fill('0')).concat(t);
-  return full.reduce((a, p) => (a << 16n) + BigInt(parseInt(p || '0', 16)), 0n);
+// Groups of an IPv6 text, 8 x 16 bit. The last 32 bits may be written as IPv4 (::ffff:192.0.2.1).
+function v6Parts(ip) {
+  const bad = (why) => new Error('bad IPv6 (' + why + '): ' + ip);
+  let text = String(ip).trim();
+  const v4 = text.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) { const n = v4ToInt(v4[2]); text = v4[1] + (n >>> 16).toString(16) + ':' + (n & 0xffff).toString(16); }
+  const halves = text.split('::');
+  if (halves.length > 2) throw bad('more than one "::"');
+  const [h, t] = [halves[0], halves[1] || ''].map((s) => (s === '' ? [] : s.split(':')));
+  if (halves.length === 1 ? h.length !== 8 : h.length + t.length > 7) throw bad('need 8 groups or ::');
+  const all = h.concat(new Array(8 - h.length - t.length).fill('0'), t);
+  if (!all.every((g) => /^[0-9a-f]{1,4}$/i.test(g))) throw bad('a group is 1 to 4 hex digits');
+  return all.map((g) => parseInt(g, 16));
 }
+function v6ToBig(ip) { return v6Parts(ip).reduce((a, g) => (a << 16n) + BigInt(g), 0n); }
 function v6Groups(big) {
   const g = [];
   for (let i = 7; i >= 0; i--) g.push(Number((big >> BigInt(i * 16)) & 0xFFFFn));
@@ -311,6 +313,9 @@ function selftest() {
   const badFrame = frame.slice(); badFrame[0] ^= 0xff;
   ok('checksum invalid on corrupted frame', checksumValid(badFrame) === false);
 
+  ok('IPv4 tail in IPv6', v6Compress(v6ToBig('::ffff:1.2.3.4')) === '::ffff:102:304' && v6Compress(v6ToBig('64:ff9b::192.0.2.33')) === '64:ff9b::c000:221');
+  ok('malformed addresses are errors', ['1..2.3/8', '0x10.0.0.1/8', '1.2.3.4/', '1.2.3.4/24.5'].every((s) => { try { subnetV4(s); return false; } catch { return true; } }) && ['12345::1', '1:2:3:4:5:6:7:8::', 'gg::1', '1::2::3'].every((s) => { try { v6ToBig(s); return false; } catch { return true; } }));
+  ok('vlsm does not wrap around', ['255.255.255.0'].every((s) => { try { vlsm(s, [{ name: 'a', ifaces: 200 }, { name: 'b', ifaces: 200 }]); return false; } catch { return true; } }));
   console.log(pass + '/' + (pass + fail) + ' checks passed');
   if (fail) { console.log('SELFTEST FAILED'); process.exit(1); }
   console.log('SELFTEST OK');

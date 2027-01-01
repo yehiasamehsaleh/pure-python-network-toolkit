@@ -30,7 +30,8 @@ function base32Decode(str) {
 }
 
 function base64Decode(str) {
-  const clean = str.replace(/[^A-Za-z0-9+/=]/g, '');
+  // host names cannot hold + and /: senders use the URL-safe alphabet with - and _
+  const clean = str.replace(/-/g, '+').replace(/_/g, '/').replace(/[^A-Za-z0-9+/=]/g, '');
   return Buffer.from(clean, 'base64');
 }
 
@@ -38,6 +39,9 @@ function extractSubdomains(lines, opts) {
   opts = opts || {};
   const domain = opts.domain || null;
   const subs = [];
+  const seen = new Set();
+  let last = null;
+  opts.dropped = 0;
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -69,6 +73,16 @@ function extractSubdomains(lines, opts) {
     if (!hostname) continue;
 
     hostname = hostname.replace(/\.$/, '');
+
+    // A log can show one lookup several times: the answer repeats the name, and a client asks for A and for AAAA.
+    // A plain list of names has neither mark, and there every line counts.
+    const key = hostname.toLowerCase();
+    const answer = /\bresponse\b|\b(?:reply|cached|forwarded)\b/i.test(trimmed);
+    const qtype = (trimmed.match(/\b(A|AAAA|TXT|CNAME|MX|NS|NULL|SRV|PTR|ANY|HTTPS)\b/) || [])[1] || null;
+    const repeated = (answer && seen.has(key)) || (last && last.key === key && qtype && last.qtype && last.qtype !== qtype);
+    seen.add(key);
+    last = { key, qtype };
+    if (repeated) { opts.dropped++; continue; }
 
     if (domain) {
       const suffix = '.' + domain.toLowerCase();
@@ -121,7 +135,7 @@ function decodeExfil(subdomains, opts) {
     }
   }
 
-  if (encoding === 'base64' || (encoding === 'auto' && /^[A-Za-z0-9+/]+=*$/.test(joined))) {
+  if (encoding === 'base64' || (encoding === 'auto' && /^[A-Za-z0-9+/_-]+=*$/.test(joined))) {
     const decoded = base64Decode(joined);
     if (decoded && decoded.length > 0) {
       const printable = decoded.filter(b => b >= 0x20 && b < 0x7F).length / decoded.length;
@@ -129,6 +143,13 @@ function decodeExfil(subdomains, opts) {
         return { encoding: 'base64', data: decoded, text: decoded.toString('utf8') };
       }
     }
+  }
+
+  // Packed or encrypted data is not printable in any encoding. Only hex digits, and among them some that
+  // base32 does not have, still means hex.
+  if (encoding === 'auto' && joined.length >= 16 && joined.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(joined) && /[0189]/.test(joined)) {
+    const decoded = hexDecode(joined);
+    return { encoding: 'hex', data: decoded, text: decoded.toString('utf8') };
   }
 
   return { encoding: 'raw', data: Buffer.from(joined), text: joined };
@@ -211,6 +232,14 @@ function selftest() {
   const result14 = decodeExfil(['Zmxh', 'Zw=='], { encoding: 'base64', separator: 'none' });
   assert(result14.text === 'flag', `base64 exfil: ${result14.text}`);
 
+  // One lookup shown several times is one chunk; a plain list keeps equal chunks
+  const twice = ['1 query 6162.e.com A', '2 query 6162.e.com AAAA', '3 query 6364.e.com A', '4 query response 6364.e.com A 1.2.3.4'];
+  assert(extractSubdomains(twice, { domain: 'e.com' }).join() === '6162,6364', 'repeated lookups are taken once');
+  assert(extractSubdomains(['00.e.com', '00.e.com'], { domain: 'e.com' }).length === 2, 'equal chunks of a list are kept');
+  const odd = Buffer.from('fbeffffefbff3e3f', 'hex');
+  assert(decodeExfil([odd.toString('base64url')], { encoding: 'base64' }).data.equals(odd), 'URL-safe base64');
+  assert(decodeExfil(['1f8b0800000000000003cb48'], {}).encoding === 'hex', 'packed data in hex');
+
   console.log(`SELFTEST OK (${n} assertions)`);
 }
 
@@ -242,7 +271,9 @@ function main() {
     const inputFile = args.find(a => !a.startsWith('--'));
     if (!inputFile) { console.error('Specify input file or --subs'); process.exit(1); }
     const lines = fs.readFileSync(inputFile, 'utf8').split(/\r?\n/);
-    subdomains = extractSubdomains(lines, { domain });
+    const info = { domain };
+    subdomains = extractSubdomains(lines, info);
+    if (info.dropped) console.error(`${info.dropped} line(s) repeat a lookup already taken (answers, or A and AAAA for one name) and were left out`);
     console.log(`Extracted ${subdomains.length} subdomains`);
   }
 

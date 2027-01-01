@@ -5,7 +5,8 @@
  *
  * A TCP Reset attack tears down someone else's connection by injecting a spoofed segment with the
  * RST flag. The segment is only honoured if its SEQUENCE NUMBER lands where the receiver expects:
- *   - classic (pre-RFC 5961): the RST is accepted iff seq == RCV.NXT exactly;
+ *   - classic (RFC 793, before RFC 5961): the RST is accepted anywhere in the window
+ *     RCV.NXT <= seq < RCV.NXT+RCV.WND (with a window of 0 only at RCV.NXT): the weakness of CVE-2004-0230;
  *   - RFC 5961 hardening: seq == RCV.NXT -> reset; seq merely IN the window (RCV.NXT..RCV.NXT+RCV.WND)
  *     but not exact -> send a challenge-ACK (NOT a reset); anything out of window -> drop.
  * So the attacker's problem is guessing RCV.NXT (easy on-path: it is the ACK field of a sniffed
@@ -85,13 +86,14 @@ function buildRst({ srcIp, dstIp, srcPort, dstPort, seq, ack = 0, window = 0 }) 
 }
 
 // Would a RST with sequence segSeq be honoured, given the receiver's RCV.NXT and window?
-// mode 'classic' -> boolean accepted (exact match only). mode 'rfc5961' -> 'reset' | 'challenge-ack' | 'drop'.
+// mode 'classic' -> boolean accepted (anywhere in the window). mode 'rfc5961' -> 'reset' | 'challenge-ack' | 'drop'.
 function rstVerdict(rcvNxt, rcvWnd, segSeq, mode = 'rfc5961') {
   const nxt = u32(rcvNxt), seq = u32(segSeq), wnd = rcvWnd >>> 0;
   const exact = seq === nxt;
   const inWindow = u32(seq - nxt) < wnd; // unsigned 32-bit distance handles wraparound
   if (mode === 'classic') {
-    return { mode, accepted: exact, effect: exact ? 'reset' : 'drop', inWindow, exact };
+    const accepted = exact || inWindow;
+    return { mode, accepted, effect: accepted ? 'reset' : 'drop', inWindow, exact };
   }
   if (mode === 'rfc5961') {
     const effect = exact ? 'reset' : (inWindow ? 'challenge-ack' : 'drop');
@@ -108,7 +110,7 @@ Usage:
   node tcp-rst-oracle.js checksum --bytes '[0,1,242,3,244,245,246,247]'
   node tcp-rst-oracle.js --selftest | --help
 
-verdict.mode: classic (accept iff seq==RCV.NXT) or rfc5961 (exact->reset, in-window->challenge-ack, else drop).
+verdict.mode: classic (RFC 793: reset anywhere in the window) or rfc5961 (exact->reset, in-window->challenge-ack, else drop).
 Exit 0 ok, 1 error.`;
 
 function assert(c, m) { if (!c) throw new Error('ASSERT FAILED: ' + m); }
@@ -135,11 +137,12 @@ function selftest() {
   assert(r.checksum !== r2.checksum, 'checksum changes with seq');
   ok('a one-off change in seq changes the RST checksum');
 
-  // classic oracle: accepted IFF exact match (both directions)
+  // classic oracle: accepted anywhere in the window, not below it and not behind it
   assert(rstVerdict(1000, 65535, 1000, 'classic').accepted === true, 'classic exact accept');
-  assert(rstVerdict(1000, 65535, 1001, 'classic').accepted === false, 'classic in-window reject');
+  assert(rstVerdict(1000, 65535, 1001, 'classic').accepted === true, 'classic in-window accept');
   assert(rstVerdict(1000, 65535, 999, 'classic').accepted === false, 'classic below reject');
-  ok('classic rule: RST accepted iff seq == RCV.NXT (1000 yes; 1001/999 no)');
+  assert(rstVerdict(1000, 500, 1500, 'classic').accepted === false && rstVerdict(1000, 0, 1000, 'classic').accepted === true, 'classic window end and window 0');
+  ok('classic rule: RST accepted in the window (1000 and 1001 yes; 999 and the end no)');
 
   // rfc5961: exact -> reset; in-window-not-exact -> challenge-ack; out -> drop (all three directions)
   assert(rstVerdict(1000, 100, 1000, 'rfc5961').effect === 'reset', '5961 exact reset');

@@ -105,7 +105,11 @@ function parseTraceFrom(kind, val) {
       const p = t.split(/[\t\s,]+/); rows.push([Number(p[0]), Number(p[1])]);
     }
   }
-  return rows;
+  // a line without two numbers is no packet
+  const good = rows.filter(r => Number.isFinite(r[0]) && Number.isFinite(r[1]));
+  if (good.length < rows.length) console.error(`${rows.length - good.length} of ${rows.length} trace entries are not "time size" and were left out`);
+  if (rows.length && !good.length) throw new Error('no "time size" entry in the trace');
+  return good;
 }
 function sortByTimeStable(trace) {
   // stable sort by time (mergesort-equivalent via index tiebreak)
@@ -434,6 +438,8 @@ function main() {
     const opt = { outInterval: a.outInterval != null ? a.outInterval : 0.04,
       inInterval: a.inInterval != null ? a.inInterval : 0.012, size: a.size || 512,
       padL: a.padL || 50, geom: !!a.geom };
+    const big = trace.filter(p => Math.abs(p[1]) > opt.size).length;
+    if (big) console.error(`${big} packet(s) are larger than --size ${opt.size}: each counts as one cell, so the byte figures come out too low`);
     const r = tamaraw(trace, opt, rng);
     const ov = overhead(trace, r.trace);
     console.log(JSON.stringify({ defense: 'tamaraw', realOut: r.realOut, realIn: r.realIn,
@@ -580,6 +586,14 @@ function selftest() {
   ok(empty.trace.length === 0, 'FRONT on empty trace -> empty');
   ok(regulator([], { origRate: 50, depRate: 0.9, budget: 10, threshold: 3.55, uploadRatio: 2, cellSize: 512, dummySize: 512 }, mulberry32(1)).trace.length === 0, 'REGULATOR on empty trace -> empty');
   ok(wtfpad([], { maxDummiesPerGap: 2, cellSize: 512 }, mulberry32(1)).trace.length === 0, 'WTF-PAD on empty trace -> empty');
+
+  { // an entry that is no packet is left out and reported; a trace of nothing else is an error
+    const say = console.error; console.error = () => {};
+    const kept = JSON.stringify(parseTraceFrom('json', '[[0,100],["x",5],[1,-50]]')) === '[[0,100],[1,-50]]';
+    let refused = false; try { parseTraceFrom('json', '[["a","b"]]'); } catch (e) { refused = true; }
+    console.error = say;
+    ok(kept, 'broken trace entry is left out'); ok(refused, 'trace without any packet is an error');
+  }
 
   console.log(`\nSELFTEST ${fail === 0 ? 'OK' : 'FAILED'}: ${pass} passed, ${fail} failed`);
   process.exit(fail === 0 ? 0 : 3);

@@ -126,7 +126,7 @@ function selftest() {
 
   // differential: 100 graphs Eulerian by construction (a random closed walk is always balanced and
   // single-component over its edge set), so each must report exists:true and cover every edge once.
-  const rng = (seed => () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff))(999);
+  const rng = (seed => () => (seed = (seed * 48271) % 0x7fffffff))(999);
   let diffOk = true;
   for (let trial = 0; trial < 100 && diffOk; trial++) {
     const n = 2 + rng() % 7;

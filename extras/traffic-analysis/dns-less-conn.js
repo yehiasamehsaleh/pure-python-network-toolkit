@@ -33,6 +33,19 @@ function isInternal(ip) {
 
 function resolvedSet(dnsText) {
   const set = new Set();
+  const V4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+  // Structured logs name the answers: JSON lines (Zeek "answers", Suricata "rdata"/"grouped") and Zeek TSV (#fields).
+  const collect = (v) => { if (typeof v === 'string') { if (V4.test(v)) set.add(v); } else if (v && typeof v === 'object') Object.values(v).forEach(collect); };
+  const walk = (o) => { if (o && typeof o === 'object') for (const [k, v] of Object.entries(o)) { if (/^(answers?|rdata|grouped)$/i.test(k)) collect(v); else walk(v); } };
+  let col = -1, structured = false;
+  for (const line of dnsText.split(/\r?\n/)) {
+    if (/^\s*\{/.test(line)) { try { walk(JSON.parse(line)); structured = true; } catch (e) { /* silent-ok: no JSON after all, the text rules below read the line */ } continue; }
+    if (line.startsWith('#fields')) { col = line.split('\t').indexOf('answers') - 1; structured = structured || col >= 0; continue; }
+    if (col >= 0 && line && line[0] !== '#') (line.split('\t')[col] || '').split(',').forEach((x) => collect(x.trim()));
+  }
+  if (structured) return set;
+  // dnsmasq ("reply name is 1.2.3.4") and host ("name has address 1.2.3.4")
+  for (const x of dnsText.matchAll(/(?:\b(?:reply|cached)\s+\S+\s+is|\bhas address)\s+((?:\d{1,3}\.){3}\d{1,3})\b/gi)) set.add(x[1]);
   // Prefer true ANSWER IPs: an IPv4 that follows an A/AAAA record-type token (dig / tshark dns.a / Zeek answers).
   // This avoids whitelisting a C2 IP that merely appears in a PTR QUERY, an NXDOMAIN echo, or a logged client IP.
   const ans = /\b(?:A|AAAA)\s+((?:\d{1,3}\.){3}\d{1,3})\b/gi;
@@ -57,6 +70,8 @@ function dstColumn(header) {
 function detect(dnsText, connsText, allow) {
   const resolved = resolvedSet(dnsText);
   const allowSet = new Set(allow || []);
+  // a Zeek log has its column names in the #fields line
+  connsText = connsText.replace(/^#fields\t/m, '');
   const lines = connsText.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));
   if (!lines.length) return { findings: [], error: 'empty conns' };
   const split = (l) => (l.indexOf('\t') !== -1 ? l.split('\t') : l.split(','));
@@ -65,13 +80,15 @@ function detect(dnsText, connsText, allow) {
   if (col < 0) return { findings: [], error: 'no dst/dest/daddr/resp_h column in the conns header' };
   const findings = [];
   const seen = new Set();
+  const v6 = new Set();
   for (let i = 1; i < lines.length; i++) {
     const dst = (split(lines[i])[col] || '').trim();
+    if (dst.includes(':')) v6.add(dst); // IPv6 is not judged here, only counted
     if (!dst || isInternal(dst) || resolved.has(dst) || allowSet.has(dst) || seen.has(dst)) continue;
     seen.add(dst);
     findings.push({ dst, severity: 'high', reason: 'public destination never resolved by DNS (direct-to-IP C2 / proxy-bypass indicator)' });
   }
-  return { findings, resolvedCount: resolved.size };
+  return { findings, resolvedCount: resolved.size, ipv6NotChecked: v6.size };
 }
 
 function usage() {
@@ -108,6 +125,14 @@ function selftest() {
   // Zeek conn.log id.resp_h column recognized
   ck('8b: Zeek id.resp_h column recognized', detect(dns, 'id.orig_h\tid.resp_h\n10.0.0.5\t203.0.113.5\n', []).findings.some((f) => f.dst === '203.0.113.5'));
 
+  // answers of Zeek (TSV, JSON), dnsmasq and host; a queried address is no answer
+  const zeek = '#fields\tts\tquery\tanswers\n1\tgood.com\tcdn.net,203.0.113.7\n1\t203.0.113.5.in-addr.arpa\t-\n';
+  for (const [name, log] of [['Zeek TSV', zeek], ['Zeek JSON', '{"query":"203.0.113.5","answers":["cdn.net","203.0.113.7"]}'], ['Suricata', '{"src_ip":"203.0.113.5","dns":{"grouped":{"A":["203.0.113.7"]}}}'],
+    ['dnsmasq', 'query[A] 203.0.113.5 from 10.0.0.5\nreply good.com is 203.0.113.7'], ['host', 'good.com has address 203.0.113.7']]) {
+    const got = detect(log, '#separator \\x09\n#fields\tid.orig_h\tid.resp_h\n10.0.0.5\t203.0.113.7\n10.0.0.5\t203.0.113.5\n10.0.0.5\t2001:db8::1\n', []);
+    ck('9: ' + name, got.findings.map((f) => f.dst).join() === '203.0.113.5' && got.ipv6NotChecked === 1, JSON.stringify(got));
+  }
+
   console.log(fails ? `SELFTEST FAILED (${fails})` : 'SELFTEST OK');
   process.exit(fails ? 1 : 0);
 }
@@ -122,6 +147,8 @@ catch (e) { console.error('read error: ' + e.message); process.exit(2); }
 const allow = opt('--allow') ? opt('--allow').split(',').map((s) => s.trim()) : [];
 const res = detect(dnsText, connsText, allow);
 if (res.error) { console.error('[!] ' + res.error); process.exit(2); }
+if (!res.resolvedCount) console.error('[!] NOT USABLE: no DNS answer was recognised in the DNS log, so every public destination counts as unresolved and the list below says nothing. Check the log format.');
+if (res.ipv6NotChecked) console.error(`[!] ${res.ipv6NotChecked} IPv6 destination(s) were not checked (IPv4 only)`);
 if (argv.includes('--json')) { console.log(JSON.stringify(res, null, 2)); process.exit(0); }
 if (!res.findings.length) { console.log(`[-] no direct-to-IP connections (all public dsts were resolved via DNS; ${res.resolvedCount} answer IPs).`); process.exit(0); }
 console.log(`[!] ${res.findings.length} direct-to-IP destination(s) (no prior DNS):`);

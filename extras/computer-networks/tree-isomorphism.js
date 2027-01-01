@@ -93,7 +93,7 @@ function selftest() {
 
   // differential: a random tree is isomorphic to a random relabeling of itself, and (almost always)
   // not isomorphic to a structurally different random tree of the same size.
-  const rng = (x => () => (x = (x * 1103515245 + 12345) & 0x7fffffff))(13);
+  const rng = (x => () => (x = (x * 48271) % 0x7fffffff))(13);
   const randomTree = (n) => { const edges = []; for (let i = 1; i < n; i++) edges.push([i, rng() % i]); return mk(n, edges); };
   const relabel = (adj) => { const n = adj.length; const perm = Array.from({ length: n }, (_, i) => i); for (let i = n - 1; i > 0; i--) { const j = rng() % (i + 1); [perm[i], perm[j]] = [perm[j], perm[i]]; } const b = Array.from({ length: n }, () => []); for (let u = 0; u < n; u++) for (const v of adj[u]) if (u < v) { b[perm[u]].push(perm[v]); b[perm[v]].push(perm[u]); } return b; };
   let selfIso = true;

@@ -190,7 +190,7 @@ function girvanNewman(edges) {
       let bestKey = null, bestVal = -1;
       for (const [k, val] of betE) if (val > bestVal + 1e-12 || (Math.abs(val - bestVal) <= 1e-12 && (bestKey === null || k < bestKey))) { if (val > bestVal + 1e-12 || k < bestKey) { bestVal = Math.max(bestVal, val); bestKey = k; } }
       if (bestKey === null) break;
-      const [a, b] = bestKey.split('\u0000');
+      const [a, b] = bestKey.split('\u0000').map((k) => (adj.has(k) ? k : [...adj.keys()].find((n) => String(n) === k))); // names may be numbers
       adj.get(a).delete(b); adj.get(b).delete(a);
       comps = connectedComponents(adj);
     }
@@ -264,6 +264,7 @@ function selftest() {
   const bad = modularity(buildAdj(twoTri).adj, [new Set(['0', '3']), new Set(['1', '4']), new Set(['2', '5'])]);
   ok('true split modularity > scrambled split (both-class on the scorer)', good > bad);
 
+  ok('numbers as node names', girvanNewman([[1, 2], [2, 3], [1, 3], [3, 4], [4, 5], [5, 6], [4, 6]]).best.length === 2);
   if (fails.length) { console.error('SELFTEST FAILED (' + fails.length + ' of ' + (pass + fails.length) + '):'); for (const f of fails) console.error('  - ' + f); process.exit(1); }
   console.log('SELFTEST OK: ' + pass + ' assertions (greedy/label/girvan all split planted 2-community graphs AND the barbell; all three leave a single clique and the empty graph un-split; P10 girvan first-split doctest; modularity true>scrambled).');
   process.exit(0);
@@ -287,5 +288,15 @@ function main() {
   else if (cmd === 'girvan') { const r = girvanNewman(edges); comms = r.best; extra = { modularity: Number(r.bestQ.toFixed(6)) }; }
   else { console.log(HELP); return; }
   console.log(JSON.stringify(Object.assign({ communities: sortComms(comms), count: comms.length }, extra)));
+}
+// an option this tool does not know must not be ignored: the result would look like the one asked for
+if (require.main === module) for (const a of process.argv.slice(2)) {
+  const name = (/^--([A-Za-z][\w-]*)/.exec(a) || [])[1];
+  if (!name || name === 'help' || name === 'selftest') continue;
+  const camel = name.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+  if (!new RegExp(`--${name}(?![\\w-])|['"\`]${name}['"\`]|\\.${camel}\\b`).test(require('fs').readFileSync(__filename, 'utf8'))) {
+    console.error(`unknown option --${name} (see --help)`);
+    process.exit(2);
+  }
 }
 if (require.main === module) main();

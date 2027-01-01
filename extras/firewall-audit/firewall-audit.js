@@ -82,8 +82,12 @@ function isWideSubnet(val) {
 
 function parseIptables(lines) {
   const rules = [];
+  let inputDrops = false;
   for (const line of lines) {
-    const trimmed = line.trim();
+    const trimmed = line.trim().replace(/^(?:sudo\s+)?(?:\/\S*\/)?ip6?tables\s+/, '');
+    // chain policy: ":INPUT DROP [0:0]" of iptables-save, "-P INPUT DROP" of a script
+    const pol = /^(?::|-P\s+)INPUT\s+(\w+)/.exec(trimmed);
+    if (pol) { inputDrops = pol[1] === 'DROP'; continue; }
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(':') || trimmed.startsWith('*') || trimmed === 'COMMIT') continue;
     if (!trimmed.startsWith('-A')) continue;
 
@@ -97,22 +101,31 @@ function parseIptables(lines) {
     else if (trimmed.includes('-j LOG')) { rule.action = 'log'; rule.log = true; }
     else rule.action = 'other';
 
-    const protoMatch = trimmed.match(/-p\s+(\S+)/);
+    // one spelling for every option, so that the long forms and lists are read as well
+    const opts = trimmed.replace(/--jump(?=\s)/g, '-j').replace(/--proto(?:col)?(?=\s)/g, '-p').replace(/--(?:source|src)(?=\s)/g, '-s')
+      .replace(/--(?:destination|dst)(?=\s)/g, '-d').replace(/--in-interface(?=\s)/g, '-i')
+      .replace(/--(?:destination-ports?|dports)(?=\s)/g, '--dport').replace(/--(?:source-ports?|sports)(?=\s)/g, '--sport')
+      .replace(/!\s+(-{1,2}[\w-]+)\s+(\S+)/g, '$1 !$2');
+    if (/^-A\b.*\s-j\s+(?:ACCEPT|MASQUERADE)\b/.test(opts)) rule.action = 'permit';
+    else if (/\s-j\s+(?:DROP|REJECT)\b/.test(opts)) rule.action = 'deny';
+    // a further match module (set, limit, mac ...) narrows the rule in a way that is not read here
+    if ([...opts.matchAll(/\s-m\s+(\S+)/g)].some((x) => !['tcp', 'udp', 'multiport', 'comment', 'state', 'conntrack'].includes(x[1]))) rule.narrowed = true;
+    const protoMatch = opts.match(/\s-p\s+(\S+)/);
     if (protoMatch) rule.proto = protoMatch[1].toLowerCase();
 
-    const srcMatch = trimmed.match(/-s\s+(\S+)/);
+    const srcMatch = opts.match(/\s-s\s+(\S+)/);
     if (srcMatch) rule.src = srcMatch[1];
 
-    const dstMatch = trimmed.match(/-d\s+(\S+)/);
+    const dstMatch = opts.match(/\s-d\s+(\S+)/);
     if (dstMatch) rule.dst = dstMatch[1];
 
-    const dportMatch = trimmed.match(/--dport\s+(\S+)/);
+    const dportMatch = opts.match(/--dport\s+(\S+)/);
     if (dportMatch) rule.dstPort = dportMatch[1];
 
-    const sportMatch = trimmed.match(/--sport\s+(\S+)/);
+    const sportMatch = opts.match(/--sport\s+(\S+)/);
     if (sportMatch) rule.srcPort = sportMatch[1];
 
-    const ifaceMatch = trimmed.match(/-i\s+(\S+)/);
+    const ifaceMatch = opts.match(/\s-i\s+(\S+)/);
     if (ifaceMatch) rule.iface = ifaceMatch[1];
 
     if (trimmed.includes('-j LOG') || trimmed.includes('--log-prefix')) rule.log = true;
@@ -122,7 +135,39 @@ function parseIptables(lines) {
 
     rules.push(rule);
   }
+  if (inputDrops && rules.length) rules.push({ raw: '(chain policy INPUT DROP)', action: 'deny', proto: 'any', src: 'any', srcPort: 'any', dst: 'any', dstPort: 'any', chain: 'INPUT', log: false, implied: true });
   return rules;
+}
+
+// "10.0.0.0 0.255.255.255" (IOS wildcard) or "10.0.0.0 255.0.0.0" (ASA mask) -> 10.0.0.0/8; other wildcards stay as written
+function ciscoNet(addr, mask) {
+  const b = mask.split('.').map(Number);
+  let bits = b.map((x) => x.toString(2).padStart(8, '0')).join('');
+  if (!/^1/.test(bits)) bits = bits.replace(/./g, (c) => (c === '1' ? '0' : '1'));
+  return /^1*0*$/.test(bits) ? `${addr}/${bits.replace(/0/g, '').length}` : `${addr} ${mask}`;
+}
+
+// one address of a Cisco rule at tokens[i]: returns [text, next index]
+function ciscoAddr(tokens, i) {
+  const t = tokens[i];
+  if (t === undefined) return ['any', i];
+  if (/^any[46]?$/i.test(t)) return ['any', i + 1];
+  if (/^(?:host|object|object-group|interface)$/i.test(t) && i + 1 < tokens.length) return [tokens[i + 1], i + 2];
+  if (/^\d+(?:\.\d+){3}$/.test(tokens[i + 1] || '')) return [ciscoNet(t, tokens[i + 1]), i + 2];
+  return [t, i + 1];
+}
+
+// one port condition at tokens[i]
+function ciscoPort(tokens, i) {
+  const t = (tokens[i] || '').toLowerCase(), v = tokens[i + 1];
+  if (t === 'range') return [`${resolvePort(v)}-${resolvePort(tokens[i + 2])}`, i + 3];
+  if (t === 'gt') return [`${Number(resolvePort(v)) + 1}-65535`, i + 2];
+  if (t === 'lt') return [`0-${Number(resolvePort(v)) - 1}`, i + 2];
+  if (t === 'neq') return [`not ${resolvePort(v)}`, i + 2];
+  if (t !== 'eq') return ['any', i];
+  const list = [];                                   // IOS takes several ports after eq
+  for (i++; i < tokens.length && (/^\d+$/.test(tokens[i]) || SERVICE_PORTS[tokens[i].toLowerCase()] !== undefined || !list.length); i++) list.push(resolvePort(tokens[i]));
+  return [list.join(','), i];
 }
 
 function parseCiscoACL(lines) {
@@ -131,8 +176,11 @@ function parseCiscoACL(lines) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('!') || trimmed.startsWith('remark')) continue;
 
-    const m = trimmed.match(/^(?:access-list\s+\S+\s+)?(?:(\d+)\s+)?(permit|deny)\s+(\S+)\s+(.*)/i);
+    const m = trimmed.match(/^(?:access-list\s+\S+\s+)?(?:line\s+\d+\s+)?(?:(?:extended|standard)\s+)?(?:(\d+)\s+)?(permit|deny)\s+(\S+)(?:\s+(.*))?$/i);
     if (!m) continue;
+    m[4] = m[4] || '';
+    // a standard list has no protocol: "permit 10.0.0.0 0.0.0.255", "permit any"
+    if (/^(?:any[46]?|host|\d+(?:\.\d+){3})$/i.test(m[3])) { m[4] = `${m[3]} ${m[4]}`; m[3] = 'ip'; }
 
     const rule = { raw: trimmed, action: m[2].toLowerCase(), proto: m[3].toLowerCase(), src: 'any', srcPort: 'any', dst: 'any', dstPort: 'any', log: false };
 
@@ -140,30 +188,14 @@ function parseCiscoACL(lines) {
     const tokens = rest.split(/\s+/);
     let i = 0;
 
-    if (i < tokens.length) {
-      if (tokens[i] === 'any') { rule.src = 'any'; i++; }
-      else if (tokens[i] === 'host' && i + 1 < tokens.length) { rule.src = tokens[i + 1]; i += 2; }
-      else { rule.src = tokens[i]; i++; if (i < tokens.length && tokens[i].match(/^\d/)) i++; }
-    }
-
-    if (rule.proto === 'tcp' || rule.proto === 'udp') {
-      if (i < tokens.length && tokens[i] === 'eq') { rule.srcPort = tokens[i + 1]; i += 2; }
-      else if (i < tokens.length && tokens[i] === 'range') { rule.srcPort = tokens[i + 1] + '-' + tokens[i + 2]; i += 3; }
-    }
-
-    if (i < tokens.length) {
-      if (tokens[i] === 'any') { rule.dst = 'any'; i++; }
-      else if (tokens[i] === 'host' && i + 1 < tokens.length) { rule.dst = tokens[i + 1]; i += 2; }
-      else { rule.dst = tokens[i]; i++; if (i < tokens.length && tokens[i].match(/^\d/)) i++; }
-    }
-
-    if (rule.proto === 'tcp' || rule.proto === 'udp') {
-      if (i < tokens.length && tokens[i] === 'eq') { rule.dstPort = tokens[i + 1]; i += 2; }
-      else if (i < tokens.length && tokens[i] === 'range') { rule.dstPort = tokens[i + 1] + '-' + tokens[i + 2]; i += 3; }
-    }
-
-    if (rest.includes('log')) rule.log = true;
-
+    const ports = rule.proto === 'tcp' || rule.proto === 'udp';
+    if (tokens[i]) [rule.src, i] = ciscoAddr(tokens, i);
+    if (ports) [rule.srcPort, i] = ciscoPort(tokens, i);
+    if (tokens[i] && !/^log/i.test(tokens[i])) [rule.dst, i] = ciscoAddr(tokens, i);
+    if (ports) [rule.dstPort, i] = ciscoPort(tokens, i);
+    if (/(?:^|\s)log(?:-input)?\b/i.test(rest)) rule.log = true;
+    if (/(?:^|\s)established\b/i.test(rest)) rule.ctstate = 'established';
+    if (tokens[i] && !/^(?:log|established)/i.test(tokens[i])) rule.narrowed = true; // icmp type, time-range, object-group of ports ...
     rules.push(rule);
   }
   return rules;
@@ -198,6 +230,7 @@ const SERVICE_PORTS = {
   snmp: 161, ldap: 389, https: 443, 'microsoft-ds': 445, microsoft_ds: 445,
   'ms-sql-s': 1433, 'ms-sql-m': 1434, oracle: 1521, mysql: 3306, rdp: 3389,
   'ms-wbt-server': 3389, postgresql: 5432, postgres: 5432, vnc: 5900, 'x11': 6000,
+  tftp: 69, cmd: 514, shell: 514, exec: 512, login: 513, sqlnet: 1521, nfs: 2049, epmap: 135, msrpc: 135, 'netbios-ns': 137,
   redis: 6379, memcache: 11211, mongodb: 27017, ntp: 123, mosh: 60000
 };
 
@@ -268,7 +301,7 @@ function parseNftRuleLine(line) {
 // rule to satisfy the shared default-deny audit; otherwise it is left to fire.
 function parseNftables(lines) {
   const rules = [];
-  let inChain = false, chainIsBase = false, chainHook = '', chainPolicy = '';
+  let chainName = '', inChain = false, chainIsBase = false, chainHook = '', chainPolicy = '';
   let sawBaseFilterChain = false, baseFilterDefaultDeny = true;
 
   const endChain = () => {
@@ -290,6 +323,7 @@ function parseNftables(lines) {
     if (/^chain\s+"?[\w./-]+"?/.test(line)) {
       if (inChain) endChain();
       inChain = true;
+      chainName = line.split(/\s+/)[1].replace(/"/g, '');
       const h = line.match(/hook\s+(\w+)/); if (h) { chainIsBase = true; chainHook = h[1].toLowerCase(); }
       const p = line.match(/policy\s+(\w+)/); if (p) chainPolicy = p[1].toLowerCase();
       if (/\}\s*$/.test(line)) endChain();
@@ -306,12 +340,12 @@ function parseNftables(lines) {
     }
     if (/^policy\b/.test(line)) { const p = line.match(/policy\s+(\w+)/); if (p) chainPolicy = p[1].toLowerCase(); continue; }
 
-    for (const r of parseNftRuleLine(line)) rules.push(r);
+    for (const r of parseNftRuleLine(line)) rules.push(Object.assign(r, { chain: chainName }));
   }
   if (inChain) endChain();
 
   if (sawBaseFilterChain && baseFilterDefaultDeny) {
-    rules.push({ raw: '(nft base-chain policy drop)', action: 'deny', proto: 'any', src: 'any', srcPort: 'any', dst: 'any', dstPort: 'any', log: false });
+    rules.push({ raw: '(nft base-chain policy drop)', implied: true, action: 'deny', proto: 'any', src: 'any', srcPort: 'any', dst: 'any', dstPort: 'any', log: false });
   }
   return rules;
 }
@@ -322,6 +356,7 @@ function parseNftables(lines) {
 // unrestricted block rule, pf passes by default and the gap is left to fire.
 function parsePf(lines) {
   const rules = [];
+  const macros = {};
   let hasBlockAll = false;
 
   for (const raw of lines) {
@@ -332,11 +367,15 @@ function parsePf(lines) {
     if (!line) continue;
     // Skip non-filter statements, macros and tables.
     if (/^(set|match|scrub|antispoof|table|option|altq|queue|anchor|load|rdr-anchor|nat-anchor|include)\b/.test(line)) continue;
-    if (/^[A-Za-z_]\w*\s*=/.test(line)) continue; // macro assignment
+    line = line.replace(/\$(\w+)/g, (all, n) => macros[n] ?? all);
+    const mac = /^([A-Za-z_]\w*)\s*=\s*(.*)$/.exec(line);
+    if (mac) { macros[mac[1]] = mac[2].replace(/"/g, ' ').trim(); continue; }
     if (!/^(block|pass)\b/.test(line)) continue;
+    // "{ 22, 23 }" becomes one word; "port = 22" and "port 22" are the same
+    line = line.replace(/\{([^{}]*)\}/g, (all, x) => `{${x.trim().split(/[\s,]+/).join(',')}}`).replace(/\bport\s*=\s*/g, 'port ');
 
     const toks = line.split(/\s+/);
-    const rule = { raw: line, action: toks[0] === 'block' ? 'deny' : 'permit', proto: 'any', src: 'any', srcPort: 'any', dst: 'any', dstPort: 'any', iface: '', log: false, quick: false };
+    const rule = { raw: line, action: toks[0] === 'block' ? 'deny' : 'permit', proto: 'any', src: 'any', srcPort: 'any', dst: 'any', dstPort: 'any', iface: '', log: false, quick: false, lastMatch: true };
     let unrestricted = true; // becomes false once a from/to/proto/port narrows it
 
     for (let i = 1; i < toks.length; i++) {
@@ -364,9 +403,43 @@ function parsePf(lines) {
   }
 
   if (hasBlockAll) {
-    rules.push({ raw: '(pf default block all)', action: 'deny', proto: 'any', src: 'any', srcPort: 'any', dst: 'any', dstPort: 'any', log: false });
+    rules.push({ raw: '(pf default block all)', implied: true, action: 'deny', proto: 'any', src: 'any', srcPort: 'any', dst: 'any', dstPort: 'any', log: false });
   }
   return rules;
+}
+
+// "22", "22,3389", "135-139", "20:25", "telnet" -> [[22,22],...]; a condition that names no ports gives []
+function portRanges(field) {
+  const out = [];
+  for (const part of String(field ?? '').replace(/[{}]/g, ' ').split(/[\s,]+/)) {
+    const m = /^(\w[\w-]*?)(?:[-:](\d+))?$/.exec(part);
+    const whole = resolvePort(part);
+    if (/^\d+$/.test(whole)) { out.push([Number(whole), Number(whole)]); continue; }
+    const lo = m && m[2] ? resolvePort(m[1]) : '';
+    if (/^\d+$/.test(lo)) out.push([Number(lo), Number(m[2])]);
+  }
+  return /^\s*(?:not\b|!)/.test(String(field)) ? [] : out;
+}
+
+const anyProto = (p) => !p || ['any', 'all', 'ip', '0'].includes(String(p).toLowerCase());
+
+// IPv4 network as [first, last], or null
+function net4(x) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/(\d{1,2}))?$/.exec(String(x).trim());
+  if (!m) return null;
+  const size = 2 ** (32 - (m[5] === undefined ? 32 : Number(m[5])));
+  const ip = ((Number(m[1]) * 256 + Number(m[2])) * 256 + Number(m[3])) * 256 + Number(m[4]);
+  const first = Math.floor(ip / size) * size;
+  return [first, first + size - 1];
+}
+
+// does every packet of rule r already match the earlier rule p?
+function covers(p, r) {
+  const addr = (a, b) => { if (isAny(a)) return true; if (isAny(b)) return false; if (a === b) return true; const x = net4(a), y = net4(b); return !!x && !!y && x[0] <= y[0] && y[1] <= x[1]; };
+  const port = (a, b) => { if (isAny(a)) return true; if (isAny(b)) return false; const x = portRanges(a), y = portRanges(b); return a === b || (y.length > 0 && y.every((q) => x.some((w) => w[0] <= q[0] && q[1] <= w[1]))); };
+  if (p.narrowed || p.ctstate || (p.iface && p.iface !== r.iface) || (p.chain || '') !== (r.chain || '') || (p.dir && p.dir !== r.dir)) return false;
+  if (p.lastMatch && !p.quick) return false; // pf: the last matching rule decides unless it says quick
+  return (anyProto(p.proto) || p.proto === r.proto) && addr(p.src, r.src) && addr(p.dst, r.dst) && port(p.srcPort, r.srcPort) && port(p.dstPort, r.dstPort);
 }
 
 function auditRules(rules) {
@@ -374,17 +447,18 @@ function auditRules(rules) {
 
   for (let i = 0; i < rules.length; i++) {
     const r = rules[i];
-    if (r.action === 'permit' && isAny(r.src) && isAny(r.dst) && (isAny(r.dstPort) || r.dstPort === 'any') && r.proto === 'any' && !r.ctstate && !r.iface) {
+    if (r.action === 'permit' && isAny(r.src) && isAny(r.dst) && (isAny(r.dstPort) || r.dstPort === 'any') && anyProto(r.proto) && isAny(r.srcPort || 'any') && !r.ctstate && !r.iface && !r.narrowed) {
       findings.push({ severity: 'CRITICAL', rule: i + 1, finding: 'Permit any-to-any (all traffic)', detail: r.raw, category: 'overly-permissive' });
     }
 
     if (r.action === 'permit' && (isAny(r.src) || isAny(r.dst))) {
-      const port = parseInt(r.dstPort, 10);
-      if (DANGEROUS_PORTS[port]) {
-        const dp = DANGEROUS_PORTS[port];
+      for (const [lo, hi] of r.ctstate && !/new/i.test(r.ctstate) ? [] : portRanges(r.dstPort)) {
+        const hit = Object.keys(DANGEROUS_PORTS).map(Number).filter((p) => p >= lo && p <= hi);
+        if (!hit.length) continue;
+        const dp = hit.map((p) => DANGEROUS_PORTS[p]).sort((a, b) => SEV_ORDER[a.severity.toLowerCase()] - SEV_ORDER[b.severity.toLowerCase()])[0];
         findings.push({
           severity: dp.severity, rule: i + 1,
-          finding: `${dp.service} (${port}) open to ${isAny(r.src) ? 'any source' : 'any destination'}`,
+          finding: `${hit.map((p) => `${DANGEROUS_PORTS[p].service} (${p})`).join(', ')} open to ${isAny(r.src) ? 'any source' : 'any destination'}`,
           detail: `${dp.reason}. ${r.raw}`,
           category: 'dangerous-port'
         });
@@ -404,10 +478,8 @@ function auditRules(rules) {
 
     for (let j = 0; j < i; j++) {
       const prev = rules[j];
-      if (prev.action === r.action && (prev.proto === r.proto || prev.proto === 'any') &&
-          !prev.ctstate && !prev.iface &&
-          isAny(prev.src) && isAny(prev.dst) && (isAny(prev.dstPort) || prev.dstPort === 'any') &&
-          (!isAny(r.src) || !isAny(r.dstPort))) {
+      if (r.implied || !['permit', 'deny'].includes(prev.action) || !['permit', 'deny'].includes(r.action)) continue;
+      if (covers(prev, r) && !(prev.action === r.action && covers(r, prev))) {
         findings.push({ severity: 'MEDIUM', rule: i + 1, finding: `Shadowed by broader rule ${j + 1}`, detail: `This rule: ${r.raw}\nShadowed by: ${prev.raw}`, category: 'shadowed' });
       }
     }
@@ -672,6 +744,12 @@ function selftest() {
   console.log('  [18] severity-filter valid-zero guard (critical not dropped): PASS');
   passed++;
 
+  const seen = (rules) => auditRules(rules).map((f) => `${f.rule}:${f.finding}`).join('|');
+  console.assert(/1:Permit any-to-any/.test(seen(parseCiscoACL(['access-list 1 permit ip any any']))), 'permit ip any any');
+  console.assert(/Telnet \(23\)/.test(seen(parseCiscoACL(['access-list O extended permit tcp any any eq telnet']))) && /RDP/.test(seen(parseIptables(['-A INPUT -p tcp -m multiport --dports 22,3389 -j ACCEPT']))), 'named ports, ASA lines, port lists');
+  console.assert(!/No default deny/.test(seen(parseIptables([':INPUT DROP [0:0]', '-A INPUT -p tcp --dport 80 -j ACCEPT']))), 'chain policy DROP is a default deny');
+  console.assert(/2:Shadowed/.test(seen(parseCiscoACL(['permit tcp 10.0.0.0 0.255.255.255 any', 'permit tcp 10.1.0.0 0.0.255.255 any eq 80']))), 'narrower network behind a wider one');
+  console.assert(/Redis/.test(seen(parsePf(['p = "{ 80 6379 }"', 'pass in proto tcp from any to any port $p']))), 'pf macros and lists with blanks');
   console.log(`\nSELFTEST OK (${passed} checks passed)`);
 }
 

@@ -72,9 +72,26 @@ const AZERTY_SHIFT_MAP = {
   0x36: '.', 0x37: '/', 0x38: '§',
 };
 
+// The key left of Z on ISO keyboards
+HID_KEY_MAP[0x64] = '\\'; HID_SHIFT_MAP[0x64] = '|';
+AZERTY_KEY_MAP[0x64] = '<'; AZERTY_SHIFT_MAP[0x64] = '>';
+
+// Third character of a key (AltGr = right Alt)
+const AZERTY_ALTGR_MAP = {
+  0x1F: '~', 0x20: '#', 0x21: '{', 0x22: '[', 0x23: '|', 0x24: '`', 0x25: '\\', 0x26: '^', 0x27: '@',
+  0x2D: ']', 0x2E: '}', 0x30: '\u00a4', 0x08: '\u20ac',
+};
+
+// Number pad with Num Lock on; the same on every layout
+const KEYPAD_MAP = {
+  0x54: '/', 0x55: '*', 0x56: '-', 0x57: '+', 0x58: '\n', 0x59: '1', 0x5A: '2', 0x5B: '3', 0x5C: '4', 0x5D: '5',
+  0x5E: '6', 0x5F: '7', 0x60: '8', 0x61: '9', 0x62: '0', 0x63: '.', 0x67: '=',
+};
+const CAPS_LOCK = 0x39;
+
 const LAYOUTS = {
   us: { normal: HID_KEY_MAP, shift: HID_SHIFT_MAP },
-  azerty: { normal: AZERTY_KEY_MAP, shift: AZERTY_SHIFT_MAP },
+  azerty: { normal: AZERTY_KEY_MAP, shift: AZERTY_SHIFT_MAP, altgr: AZERTY_ALTGR_MAP },
 };
 
 // ---------------------------------------------------------------------------
@@ -89,9 +106,13 @@ function decodeReport(reportBytes, layout) {
   for (let i = 2; i < Math.min(reportBytes.length, 8); i++) {
     const code = reportBytes[i];
     if (code === 0) continue;
-    const map = shift ? maps.shift : maps.normal;
-    const ch = map[code];
-    if (ch !== undefined) {
+    const altgr = !!(modifiers & 0x40) && maps.altgr;
+    const map = altgr ? maps.altgr : shift ? maps.shift : maps.normal;
+    const ch = map[code] !== undefined ? map[code] : altgr ? undefined : KEYPAD_MAP[code];
+    // Ctrl, left Alt and the Windows key make a command of the key, not text (AltGr can come with left Ctrl)
+    if ((modifiers & 0x9D) && !altgr) {
+      keys.push({ code, char: null, shift, modifiers });
+    } else if (ch !== undefined) {
       keys.push({ code, char: ch, shift });
     } else {
       keys.push({ code, char: null, shift });
@@ -127,9 +148,9 @@ function parsePcapReports(pcapPath) {
 
   const magic = data.readUInt32LE(0);
   let le = true;
-  if (magic === 0xa1b2c3d4) {
+  if (magic === 0xa1b2c3d4 || magic === 0xa1b23c4d) { // micro- or nanoseconds
     le = true;
-  } else if (magic === 0xd4c3b2a1) {
+  } else if (magic === 0xd4c3b2a1 || magic === 0x4d3cb2a1) {
     le = false;
   } else {
     throw new Error(`Not a pcap file (magic: 0x${magic.toString(16)})`);
@@ -187,22 +208,49 @@ function parsePcapReports(pcapPath) {
 // ---------------------------------------------------------------------------
 function reconstructText(reports, layout) {
   const chars = [];
+  let at = 0;      // the place where the next character goes
   const keystrokes = [];
   let prevCodes = new Set();
+  let caps = false;
 
   for (const report of reports) {
+    // Too many keys at once: every slot holds an error code (1-3) and the report says nothing about the keys
+    if (report.length >= 3 && report[2] >= 1 && report[2] <= 3) continue;
     const decoded = decodeReport(report, layout);
     const currentCodes = new Set(decoded.map(d => d.code));
 
     for (const key of decoded) {
       if (prevCodes.has(key.code)) continue;
+      if (key.code === CAPS_LOCK) {
+        caps = !caps;
+        keystrokes.push({ action: 'capslock', on: caps });
+        continue;
+      }
+      if (key.modifiers) {
+        keystrokes.push({ action: 'shortcut', code: key.code, modifiers: key.modifiers });
+        continue;
+      }
+      // Caps Lock turns the case of the letters around
+      if (caps && key.char !== null && /^[a-z]$/i.test(key.char)) key.char = key.shift ? key.char.toLowerCase() : key.char.toUpperCase();
+      // Right, Left, Delete, Home, End (also on the number pad without Num Lock they have codes of their own)
+      const moved = { 0x4F: 'right', 0x50: 'left', 0x4C: 'delete', 0x4A: 'home', 0x4D: 'end' }[key.code];
+      if (moved) {
+        const row = chars.lastIndexOf('\n', at - 1) + 1, rowEnd = chars.indexOf('\n', at);
+        if (moved === 'right') at = Math.min(chars.length, at + 1);
+        if (moved === 'left') at = Math.max(0, at - 1);
+        if (moved === 'delete') chars.splice(at, 1);
+        if (moved === 'home') at = at ? row : 0;
+        if (moved === 'end') at = rowEnd === -1 ? chars.length : rowEnd;
+        keystrokes.push({ action: moved, code: key.code });
+        continue;
+      }
       if (key.char === '\b') {
-        if (chars.length > 0) {
-          const removed = chars.pop();
+        if (at > 0) {
+          const [removed] = chars.splice(--at, 1);
           keystrokes.push({ action: 'backspace', removed });
         }
       } else if (key.char !== null) {
-        chars.push(key.char);
+        chars.splice(at++, 0, key.char);
         keystrokes.push({ action: 'type', char: key.char, code: key.code, shift: key.shift });
       } else {
         keystrokes.push({ action: 'unknown', code: key.code, shift: key.shift });
@@ -217,6 +265,12 @@ function reconstructText(reports, layout) {
 // Selftest
 // ---------------------------------------------------------------------------
 function selftest() {
+  {
+    // a c, left, b, home, x, end, d, left, delete
+    const keys = [0x04, 0x06, 0x50, 0x05, 0x4A, 0x1B, 0x4D, 0x07, 0x50, 0x4C];
+    const text = reconstructText(keys.flatMap((k) => [Buffer.from([0, 0, k, 0, 0, 0, 0, 0]), Buffer.alloc(8)])).text;
+    if (text !== 'xabc') { console.error('SELFTEST FAIL: arrow keys and Delete: ' + text); process.exit(1); }
+  }
   let assertions = 0;
   function assert(cond, msg) {
     if (!cond) { console.error('ASSERT FAIL: ' + msg); process.exit(1); }
@@ -479,6 +533,18 @@ function selftest() {
 
   try { fs.unlinkSync(pcapFile); } catch {}
   try { fs.unlinkSync(mixedFile); } catch {}
+
+  // Caps Lock, number pad, too many keys, commands, AltGr
+  {
+    const rep = (code, mod) => Buffer.from([mod || 0, 0, code, 0, 0, 0, 0, 0]), up = Buffer.alloc(8);
+    const typed = (layout, ...keys) => reconstructText(keys.flatMap((k) => [rep(...[].concat(k)), up]), layout).text;
+    assert(typed('us', 0x39, 0x04, 0x1e, [0x04, 2], 0x39, 0x04) === 'A1aa', 'Caps Lock');
+    assert(typed('us', 0x59, 0x57, 0x62) === '1+0', 'number pad');
+    assert(typed('us', 0x04, [0x06, 1], [0x19, 0x10], 0x05) === 'ab', 'Ctrl+C and Ctrl+V are not text');
+    assert(typed('azerty', [0x27, 0x40], [0x22, 0x41], 0x64) === '@[<', 'AZERTY AltGr');
+    const held = Buffer.from([0, 0, 4, 5, 0, 0, 0, 0]);
+    assert(reconstructText([held, Buffer.from([0, 0, 1, 1, 1, 1, 1, 1]), held, up]).text === 'ab', 'report with too many keys');
+  }
 
   console.log(`SELFTEST OK (${assertions} assertions)`);
 }

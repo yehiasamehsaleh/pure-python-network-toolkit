@@ -65,7 +65,7 @@ const WIRESHARK_FILTERS = {
   },
   'credential-theft': {
     desc: 'Cleartext credential protocols - FTP/Telnet/HTTP auth/LDAP/SMTP',
-    filter: 'ftp.request.command == "PASS" or telnet or (http.authorization and !tls) or ldap.bindRequest and !(ldap.bindRequest.mechanism)',
+    filter: 'ftp.request.command == "PASS" or telnet or (http.authorization and !tls) or ldap.simple',
     tshark: 'tshark -r {FILE} -T fields -e frame.time -e ip.src -e ip.dst -e _ws.col.Protocol -e _ws.col.Info -Y "ftp.request.command==PASS or telnet or http.authorization"'
   },
   'sqli': {
@@ -81,7 +81,7 @@ const WIRESHARK_FILTERS = {
   'path-traversal': {
     desc: 'Path traversal/LFI attempts in HTTP traffic',
     filter: 'http.request.uri contains "../" or http.request.uri contains "..%2f" or http.request.uri contains "%2e%2e" or http.request.uri contains "/etc/passwd" or http.request.uri contains "\\\\windows\\\\"',
-    tshark: 'tshark -r {FILE} -T fields -e frame.time -e ip.src -e http.host -e http.request.uri -Y "http.request.uri contains ../ or http.request.uri contains /etc/passwd"'
+    tshark: 'tshark -r {FILE} -T fields -e frame.time -e ip.src -e http.host -e http.request.uri -Y "http.request.uri contains \\"../\\" or http.request.uri contains \\"/etc/passwd\\""'
   },
   'port-scan': {
     desc: 'Port scanning - SYN without ACK, RST floods',
@@ -90,8 +90,8 @@ const WIRESHARK_FILTERS = {
   },
   'tls-anomaly': {
     desc: 'TLS anomalies - expired/self-signed certs, weak ciphers, cert errors',
-    filter: 'tls.alert or (tls.handshake.type == 11 and x509sat.CountryName == "") or ssl.handshake.ciphersuite == 0x002f',
-    tshark: 'tshark -r {FILE} -T fields -e frame.time -e ip.src -e ip.dst -e tls.handshake.extensions_server_name -e x509ce.dNSName -e tls.alert.description -Y "tls.alert"'
+    filter: 'tls.alert_message or (tls.handshake.type == 11 and x509sat.CountryName == "") or (tls.handshake.type == 2 and tls.handshake.ciphersuite == 0x002f)',
+    tshark: 'tshark -r {FILE} -T fields -e frame.time -e ip.src -e ip.dst -e tls.handshake.extensions_server_name -e x509ce.dNSName -e tls.alert_message.desc -Y "tls.alert_message"'
   },
   'icmp-tunnel': {
     desc: 'ICMP tunneling - large ICMP payloads',
@@ -100,8 +100,8 @@ const WIRESHARK_FILTERS = {
   },
   'kerberos-attack': {
     desc: 'Kerberoasting/AS-REP roasting - TGS-REQ for SPNs, RC4 encryption',
-    filter: 'kerberos.msg.type == 13 or (kerberos.msg.type == 12 and kerberos.etype == 23)',
-    tshark: 'tshark -r {FILE} -T fields -e frame.time -e ip.src -e kerberos.CNameString -e kerberos.SNameString -e kerberos.etype -Y "kerberos.msg.type==13 or kerberos.etype==23"'
+    filter: 'kerberos.msg_type == 13 or (kerberos.msg_type == 12 and kerberos.etype == 23)',
+    tshark: 'tshark -r {FILE} -T fields -e frame.time -e ip.src -e kerberos.CNameString -e kerberos.SNameString -e kerberos.etype -Y "kerberos.msg_type==13 or kerberos.etype==23"'
   },
   'smb-recon': {
     desc: 'SMB reconnaissance - share enumeration, file browsing',
@@ -131,8 +131,8 @@ function parsePcapGlobal(buf) {
   if (buf.length < 24) return null;
   const magic = buf.readUInt32LE(0);
   let le = true;
-  if (magic === PCAP_MAGIC_LE) le = true;
-  else if (magic === PCAP_MAGIC_BE) le = false;
+  if (magic === PCAP_MAGIC_LE || magic === 0xa1b23c4d) le = true; // a1b23c4d: time stamps in nanoseconds
+  else if (magic === PCAP_MAGIC_BE || magic === 0x4d3cb2a1) le = false;
   else if (magic === PCAPNG_MAGIC) return { format: 'pcapng', note: 'pcapng detected - use tshark for full parsing' };
   else return null;
   return {
@@ -145,11 +145,39 @@ function parsePcapGlobal(buf) {
   };
 }
 
+// One direction of a TCP connection from its segments [{seq, data}]: ordered by sequence number (which can run
+// over 2^32), with repeated and overlapping bytes taken once.
+function joinSegments(segments) {
+  if (!segments.length) return Buffer.alloc(0);
+  const base = segments[0].seq;
+  const list = segments.map((s) => ({ at: (s.seq - base) | 0, data: s.data })).sort((a, b) => a.at - b.at || b.data.length - a.data.length);
+  const out = [];
+  let next = list[0].at;
+  for (const s of list) {
+    const old = next - s.at;                       // bytes of this segment that are there already
+    if (old >= s.data.length) continue;
+    out.push(old > 0 ? s.data.subarray(old) : s.data);
+    next = s.at + s.data.length;
+  }
+  return Buffer.concat(out);
+}
+
+// Where the IPv4 header starts in the packet at off, or -1. Ethernet with VLAN tags (1), raw IP (101, 12, 14, 228),
+// Linux cooked (113, 276) and loopback (0, 108).
+function ipv4Start(buf, off, len, linkType) {
+  let at = off + { 1: 14, 101: 0, 12: 0, 14: 0, 228: 0, 113: 16, 276: 20, 0: 4, 108: 4 }[linkType];
+  if (linkType === 1) {
+    while (at + 4 <= off + len && [0x8100, 0x88a8].includes(buf.readUInt16BE(at - 2))) at += 4;
+    if (at > off + len || buf.readUInt16BE(at - 2) !== 0x0800) return -1;
+  }
+  return at + 20 <= off + len && buf[at] >> 4 === 4 ? at : -1; // NaN (unknown link type) fails the comparison
+}
+
 function extractSessions(buf, header, opts) {
   const sessions = new Map();
   let offset = 24;
   const le = header.le;
-  let pktNum = 0;
+  let pktNum = 0, notRead = 0;
 
   while (offset + 16 <= buf.length) {
     const tsSec = readUint32(buf, offset, le);
@@ -161,12 +189,11 @@ function extractSessions(buf, header, opts) {
     if (offset + inclLen > buf.length) break;
     pktNum++;
 
-    if (header.linkType === 1 && inclLen >= 34) {
-      const ethType = buf.readUInt16BE(offset + 12);
-      if (ethType === 0x0800) {
-        const ipOffset = offset + 14;
-        const ipVer = (buf[ipOffset] >> 4) & 0xf;
-        if (ipVer === 4) {
+    const ipOffset = ipv4Start(buf, offset, inclLen, header.linkType);
+    if (ipOffset < 0) notRead++;
+    else {
+      {
+        {
           const ihl = (buf[ipOffset] & 0xf) * 4;
           const totalLen = buf.readUInt16BE(ipOffset + 2);
           const proto = buf[ipOffset + 9];
@@ -174,7 +201,7 @@ function extractSessions(buf, header, opts) {
           const dstIP = `${buf[ipOffset + 16]}.${buf[ipOffset + 17]}.${buf[ipOffset + 18]}.${buf[ipOffset + 19]}`;
 
           let srcPort = 0, dstPort = 0;
-          if ((proto === 6 || proto === 17) && inclLen >= 14 + ihl + 4) {
+          if ((proto === 6 || proto === 17) && offset + inclLen >= ipOffset + ihl + 4) {
             srcPort = buf.readUInt16BE(ipOffset + ihl);
             dstPort = buf.readUInt16BE(ipOffset + ihl + 2);
           }
@@ -192,7 +219,8 @@ function extractSessions(buf, header, opts) {
             continue;
           }
 
-          const key = [srcIP, srcPort, dstIP, dstPort, proto].sort().join('-');
+          const ends = [`${srcIP}:${srcPort}`, `${dstIP}:${dstPort}`].sort(); // address and port stay together
+          const key = `${ends.join('-')}-${proto}`;
           if (!sessions.has(key)) {
             sessions.set(key, {
               srcIP, srcPort, dstIP, dstPort,
@@ -212,7 +240,7 @@ function extractSessions(buf, header, opts) {
     offset += inclLen;
   }
 
-  return { sessions: Array.from(sessions.values()), totalPackets: pktNum };
+  return { sessions: Array.from(sessions.values()), totalPackets: pktNum, notRead };
 }
 
 function extractDNS(buf, header) {
@@ -226,13 +254,12 @@ function extractDNS(buf, header) {
     offset += 16;
     if (offset + inclLen > buf.length) break;
 
-    if (header.linkType === 1 && inclLen >= 14 + 20 + 8 + 12) {
-      const ethType = buf.readUInt16BE(offset + 12);
-      if (ethType === 0x0800) {
-        const ipOffset = offset + 14;
+    const ipOffset = ipv4Start(buf, offset, inclLen, header.linkType);
+    if (ipOffset >= 0 && offset + inclLen >= ipOffset + 20 + 8) {
+      {
         const proto = buf[ipOffset + 9];
         const ihl = (buf[ipOffset] & 0xf) * 4;
-        if (proto === 17) {
+        if (proto === 17 && ipOffset + ihl + 8 <= offset + inclLen) {
           const udpOff = ipOffset + ihl;
           const srcPort = buf.readUInt16BE(udpOff);
           const dstPort = buf.readUInt16BE(udpOff + 2);
@@ -260,7 +287,7 @@ function extractDNS(buf, header) {
                 const srcIP = `${buf[ipOffset + 12]}.${buf[ipOffset + 13]}.${buf[ipOffset + 14]}.${buf[ipOffset + 15]}`;
                 let qtype = 0;
                 if (nameOff + 3 <= offset + inclLen) qtype = buf.readUInt16BE(nameOff + 1);
-                const qtypeStr = { 1: 'A', 2: 'NS', 5: 'CNAME', 6: 'SOA', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 255: 'ANY' }[qtype] || String(qtype);
+                const qtypeStr = { 1: 'A', 2: 'NS', 5: 'CNAME', 6: 'SOA', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 64: 'SVCB', 65: 'HTTPS', 255: 'ANY' }[qtype] || String(qtype);
                 queries.push({
                   time: new Date(tsSec * 1000).toISOString(),
                   src: srcIP, qname, qtype: qtypeStr,
@@ -275,6 +302,41 @@ function extractDNS(buf, header) {
     offset += inclLen;
   }
   return queries;
+}
+
+// Requests and answers of HTTP/1.x, read from the reassembled directions of each connection
+function extractHTTP(buf, header, opts) {
+  const sides = new Map();
+  for (let offset = 24; offset + 16 <= buf.length;) {
+    const inclLen = readUint32(buf, offset + 8, header.le), tsSec = readUint32(buf, offset, header.le);
+    offset += 16;
+    if (offset + inclLen > buf.length) break;
+    const ip = ipv4Start(buf, offset, inclLen, header.linkType), end = offset + inclLen;
+    offset = end;
+    if (ip < 0 || buf[ip + 9] !== 6) continue;
+    const tcp = ip + (buf[ip] & 0xf) * 4;
+    if (tcp + 20 > end) continue;
+    const total = buf.readUInt16BE(ip + 2), from = tcp + (buf[tcp + 12] >> 4) * 4;
+    const data = buf.subarray(from, total ? Math.min(end, ip + total) : end); // without the padding of short frames
+    if (!data.length) continue;
+    const src = [...buf.subarray(ip + 12, ip + 16)].join('.'), dst = [...buf.subarray(ip + 16, ip + 20)].join('.');
+    const srcPort = buf.readUInt16BE(tcp), dstPort = buf.readUInt16BE(tcp + 2);
+    if ((opts.srcFilter && src !== opts.srcFilter && dst !== opts.srcFilter) || (opts.dstFilter && src !== opts.dstFilter && dst !== opts.dstFilter) || (opts.portFilter && srcPort !== opts.portFilter && dstPort !== opts.portFilter)) continue;
+    const key = `${src}:${srcPort}>${dst}:${dstPort}`;
+    if (!sides.has(key)) sides.set(key, { src, srcPort, dst, dstPort, tsSec, segments: [] });
+    sides.get(key).segments.push({ seq: buf.readUInt32BE(tcp + 4), data });
+  }
+  const out = [];
+  for (const { segments, tsSec, ...ends } of sides.values()) {
+    const text = joinSegments(segments).toString('latin1');
+    for (const m of text.matchAll(/(?:([A-Z]{3,10}) (\S+) HTTP\/1\.[01]|HTTP\/1\.[01] (\d{3})[^\r\n]*)\r\n((?:[^\r\n]+\r\n)*)/g)) {
+      const field = (n) => (m[4].match(new RegExp('^' + n + ':[ \\t]*([^\\r\\n]*)', 'im')) || [])[1] || '';
+      out.push(m[1]
+        ? { type: 'request', connectionStart: new Date(tsSec * 1000).toISOString(), ...ends, method: m[1], host: field('Host'), uri: m[2], userAgent: field('User-Agent') }
+        : { type: 'response', connectionStart: new Date(tsSec * 1000).toISOString(), ...ends, status: +m[3], contentType: field('Content-Type'), contentLength: field('Content-Length') });
+    }
+  }
+  return out;
 }
 
 function generateTsharkCmd(file, mode) {
@@ -420,6 +482,20 @@ function selftest() {
   console.log('  [10] Attack-specific filter templates: PASS');
   passed++;
 
+  {
+    const cap = (...frames) => { const h = Buffer.alloc(24); h.writeUInt32LE(0xa1b23c4d, 0); h.writeUInt32LE(1, 20); return Buffer.concat([h, ...frames.map((f) => { const p = Buffer.alloc(16); p.writeUInt32LE(f.length, 8); p.writeUInt32LE(f.length, 12); return Buffer.concat([p, f]); })]); };
+    const tcp = (sp, dp, seq, text, vlan) => { const f = Buffer.alloc(54 + text.length); f[14] = 0x45; f.writeUInt16BE(40 + text.length, 16); f[23] = 6; Buffer.from([10, 0, 0, 5, 10, 0, 0, 9]).copy(f, 26); f.writeUInt16BE(sp, 34); f.writeUInt16BE(dp, 36); f.writeUInt32BE(seq, 38); f[46] = 0x50; f.write(text, 54, 'latin1'); return Buffer.concat([f.subarray(0, 12), Buffer.from(vlan ? '810000050800' : '0800', 'hex'), f.subarray(14), Buffer.alloc(Math.max(0, 60 - f.length))]); };
+    const file = cap(tcp(1, 2, 1, ''), tcp(2, 1, 1, '', true)), head = parsePcapGlobal(file);
+    console.assert(head && extractSessions(file, head, {}).sessions.length === 2, 'port 1 to 2 and port 2 to 1 are two sessions (nanosecond file, VLAN tag)');
+    const web = cap(tcp(4000, 80, 1, ''), tcp(4000, 80, 9, '1.1\r\nHost: h\r\n\r\n'), tcp(4000, 80, 1, 'GET /x H'), tcp(4000, 80, 9, 'TTP/'));
+    console.assert(extractHTTP(web, head, {}).length === 0, 'HTTP: broken text gives nothing');
+    const ok = extractHTTP(cap(tcp(4000, 80, 1, ''), tcp(4000, 80, 9, 'TTP/1.1\r\nHost: h\r\n\r\n'), tcp(4000, 80, 1, 'GET /x H')), head, {});
+    console.assert(ok.length === 1 && ok[0].host === 'h' && ok[0].uri === '/x', 'HTTP request over two segments in the wrong order');
+    passed++;
+    console.assert(!/kerberos\.msg\.type|tls\.alert(?!_)|bindRequest\.mechanism|contains \.\./.test(JSON.stringify(WIRESHARK_FILTERS)), 'field names that Wireshark does not have');
+    console.log('  [11] Sessions, link forms and HTTP: PASS');
+  }
+
   console.log(`\nSELFTEST OK (${passed} checks passed)`);
 }
 
@@ -505,9 +581,16 @@ function main() {
     process.exit(0);
   }
 
-  let output = '';
+  if (![1, 101, 12, 14, 228, 113, 276, 0, 108].includes(header.linkType)) { console.error(`NOT ANALYZED: link type ${header.linkType} is not supported`); process.exit(2); }
+  const { notRead } = extractSessions(buf, header, {});
+  if (notRead) console.error(`${notRead} packet(s) are not IPv4 (IPv6, ARP and others) and were left out`);
 
-  if (args.includes('--dns')) {
+  let output = '';
+  if (args.includes('--http')) {
+    const items = extractHTTP(buf, header, opts);
+    output = args.includes('--json') ? JSON.stringify(items, null, 2) : [`HTTP messages (${items.length} total)`, '='.repeat(80),
+      ...items.map((x) => `${x.src}:${x.srcPort} -> ${x.dst}:${x.dstPort}  ${x.type === 'request' ? `${x.method} ${x.host}${x.uri}` : `${x.status} ${x.contentType} ${x.contentLength}`}`)].join('\n');
+  } else if (args.includes('--dns')) {
     const queries = extractDNS(buf, header);
     if (args.includes('--json')) {
       output = JSON.stringify(queries, null, 2);

@@ -13,11 +13,13 @@ const SIGNATURES = [
   { os: 'Linux', ver: '2.6+', ttl: 64, win: 5840, mss: 1460, opts: 'M,S,T,N,W', df: true },
   { os: 'Linux', ver: '3.x', ttl: 64, win: 14600, mss: 1460, opts: 'M,S,T,N,W', df: true },
   { os: 'Linux', ver: '4.x', ttl: 64, win: 29200, mss: 1460, opts: 'M,S,T,N,W', df: true },
+  { os: 'Linux', ver: '4.20+', ttl: 64, win: 64240, mss: 1460, opts: 'M,S,T,N,W', df: true }, // 44 * MSS
   { os: 'Linux', ver: '5.x+', ttl: 64, win: 65535, mss: 1460, opts: 'M,S,T,N,W', df: true },
   { os: 'Linux', ver: '5.x/6.x', ttl: 64, win: 65535, mss: 1380, opts: 'M,S,T,N,W', df: true },
   { os: 'Linux', ver: 'generic', ttl: 64, win: null, mss: 1460, opts: 'M,S,T,N,W', df: true },
   { os: 'Windows', ver: 'XP', ttl: 128, win: 65535, mss: 1460, opts: 'M,N,N,S', df: true },
   { os: 'Windows', ver: 'Vista/7', ttl: 128, win: 8192, mss: 1460, opts: 'M,N,W,N,N,S', df: true },
+  { os: 'Windows', ver: '10/11', ttl: 128, win: 64240, mss: 1460, opts: 'M,N,W,N,N,S', df: true }, // 44 * MSS
   { os: 'Windows', ver: '7/2008R2', ttl: 128, win: 8192, mss: 1460, opts: 'M,N,W,N,N,T,S', df: true },
   { os: 'Windows', ver: '8/10/11', ttl: 128, win: 65535, mss: 1460, opts: 'M,N,W,N,N,T,S', df: true },
   { os: 'Windows', ver: '10/11/Server2019+', ttl: 128, win: 65535, mss: 1460, opts: 'M,N,W,S,T', df: true },
@@ -157,6 +159,8 @@ Packet fields can be extracted from tcpdump/tshark:
       Object.assign(packet, p);
       break;
     }
+    console.error(`unknown or incomplete argument: ${args[i]} (see --help)`);
+    process.exit(2);
   }
 
   if (file) {
@@ -170,6 +174,7 @@ Packet fields can be extracted from tcpdump/tshark:
     packets.push(packet);
   }
 
+  if (!packets.length) { console.error('NOT ANALYZED: no packet given (at least ttl is needed)'); process.exit(2); }
   const results = packets.map(p => ({ input: p, matches: matchSignature(p) }));
 
   if (json) {
@@ -251,4 +256,14 @@ function selftest() {
   process.exit(0);
 }
 
+// an option this tool does not know must not be ignored: the result would look like the one asked for
+for (const a of process.argv.slice(2)) {
+  const name = (/^--([A-Za-z][\w-]*)/.exec(a) || [])[1];
+  if (!name || name === 'help' || name === 'selftest') continue;
+  const camel = name.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+  if (!new RegExp(`--${name}(?![\\w-])|['"\`]${name}['"\`]|\\.${camel}\\b`).test(require('fs').readFileSync(__filename, 'utf8'))) {
+    console.error(`unknown option --${name} (see --help)`);
+    process.exit(2);
+  }
+}
 main();

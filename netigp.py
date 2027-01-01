@@ -19,6 +19,9 @@ Needs: a raw socket for IP protocol 89, which means root on Linux or an
 administrator on Windows, and an address on a link where a router runs OSPF
 version 2 without authentication. The area, the hello and dead intervals,
 the subnet mask and the MTU must equal the router's, as for any neighbour.
+Stub and not-so-stubby areas are recognised from the router's hello. On a link
+with several routers the collector joins the designated router or its backup,
+because only those two exchange their database with everyone.
 The collector always takes the slave role of the database exchange, which
 needs a router ID lower than the neighbour's; the default 0.0.0.1 is lower
 than any real one.
@@ -140,7 +143,9 @@ class Collector(object):
         self.dd_seq = 0
         self.last_dbd = None
         self.wanted = {}
-        self.db = {}
+        self.asked = ()        # the LSAs of the request that is on its way
+        self.options = 0x02    # the kind of area: 0x02 normal, 0x08 not-so-stubby, neither stub
+        self.db = {}           # key -> (sequence, age, checksum)
         self.events = []       # (time, text)
         self.records = []      # router LSAs ready to be written: dicts in the nettopo history form
         self.rejected = 0
@@ -156,29 +161,41 @@ class Collector(object):
 
     def _hello(self):
         mask = pack4(str(self.iface.netmask))
-        body = mask + struct.pack("!HBBI", self.hello, 0x02, 0, self.dead) + pack4(self.nbr_dr) + pack4("0.0.0.0")
+        body = mask + struct.pack("!HBBI", self.hello, self.options, 0, self.dead) + pack4(self.nbr_dr) + pack4("0.0.0.0")
         if self.nbr:
             body += pack4(self.nbr)
         return (ALL_ROUTERS, build(HELLO, self.me, self.area, body))
 
     def _dbd(self, flags, seq):
-        packet = build(DBD, self.me, self.area, struct.pack("!HBBI", self.mtu, 0x02, flags, seq))
+        packet = build(DBD, self.me, self.area, struct.pack("!HBBI", self.mtu, self.options & 0x02, flags, seq))
         self.last_dbd = packet
         return (self.nbr_addr, packet)
 
     def _requests(self):
-        keys = heapq.nsmallest(80, self.wanted)
+        keys = self.asked = heapq.nsmallest(80, self.wanted)
         body = b"".join(struct.pack("!I", k[0]) + pack4(k[1]) + pack4(k[2]) for k in keys)
         return (self.nbr_addr, build(LSR, self.me, self.area, body))
+
+    def _down(self, now, why):
+        self._set(now, "down", why)
+        self.nbr = self.nbr_addr = None
+        self.nbr_dr = "0.0.0.0"
+        self.wanted = {}
+
+    def _newer(self, key, seq, age, check):
+        """Whether an LSA is newer than the copy held, RFC 2328 section 13.1."""
+        if key not in self.db:
+            return age < MAX_AGE    # the withdrawal of something never held is no news
+        have_seq, have_age, have_check = self.db[key]
+        if seq != have_seq or check != have_check:
+            return (signed(seq), check) > (signed(have_seq), have_check)
+        return age >= MAX_AGE > have_age
 
     def tick(self, now):
         """Timers. Returns packets to send."""
         out = []
         if self.state != "down" and now - self.last_heard > self.dead:
-            self._set(now, "down", "no hello for %d s" % self.dead)
-            self.nbr = self.nbr_addr = None
-            self.nbr_dr = "0.0.0.0"
-            self.wanted = {}
+            self._down(now, "no hello for %d s" % self.dead)
         if now >= self.next_hello:
             out.append(self._hello())
             self.next_hello = now + self.hello
@@ -212,7 +229,7 @@ class Collector(object):
             if len(body) < 20:
                 self.rejected += 1
                 return []
-            every, _options, _priority, dead = struct.unpack("!HBBI", body[4:12])
+            every, options, _priority, dead = struct.unpack("!HBBI", body[4:12])
             wrong = []
             if every != self.hello:
                 wrong.append("hello interval %d s, ours %d s" % (every, self.hello))
@@ -223,6 +240,12 @@ class Collector(object):
             if wrong:
                 self.note(now, "hello from %s ignored: %s" % (rid, "; ".join(wrong)))
                 return []
+            leaders = (ip4(body[12:16]), ip4(body[16:20]))     # the designated router and its backup
+            if leaders != ("0.0.0.0", "0.0.0.0") and source not in leaders:
+                if rid == self.nbr:
+                    self._down(now, "it is not the designated router, that is %s" % leaders[0])
+                return []   # it exchanges nothing with us
+            self.options = options & 0x0A
             if self.nbr is None:
                 self.nbr, self.nbr_addr = rid, source
                 self._set(now, "init")
@@ -273,9 +296,8 @@ class Collector(object):
             if self.state == "exchange":
                 if seq != (self.dd_seq + 1) & 0xFFFFFFFF or not flags & FLAG_MASTER:
                     return out
-                for key, lsa_seq, age, _raw in lsa_headers(body[8:]):
-                    have = self.db.get(key)
-                    if have is None or signed(lsa_seq) > signed(have[0]):
+                for key, lsa_seq, age, raw in lsa_headers(body[8:]):
+                    if self._newer(key, lsa_seq, age, raw[16:18]):
                         if key in self.wanted or len(self.wanted) < MAX_LSAS:
                             self.wanted[key] = lsa_seq
                         else:
@@ -308,13 +330,15 @@ class Collector(object):
                 (key, seq, age, raw), = lsa_headers(lsa[:20])
                 acks.append(raw)
                 self.wanted.pop(key, None)
-                have = self.db.get(key)
-                if have is not None and signed(seq) <= signed(have[0]) and not (age >= MAX_AGE > have[1]):
+                if not self._newer(key, seq, age, raw[16:18]):
                     continue  # a copy of what is already held
-                if have is None and len(self.db) >= MAX_LSAS:
+                if key not in self.db and len(self.db) >= MAX_LSAS:
                     self.dropped += 1
                     continue
-                self.db[key] = (seq, age)
+                if age >= MAX_AGE:
+                    del self.db[key]    # a router that comes back counts from the start again
+                else:
+                    self.db[key] = (seq, age, raw[16:18])
                 if key[0] == 1:
                     self.records.append({"ts": round(now, 6), "router": key[2], "area": self.area, "age": age,
                                          "seq": seq, "links": router_links(lsa)})
@@ -322,8 +346,10 @@ class Collector(object):
                 out.append((self.nbr_addr, build(ACK, self.me, self.area, b"".join(acks))))
             if self.state == "loading":
                 if self.wanted:
-                    out.append(self._requests())
-                    self.next_resend = now + 5
+                    # one request at a time; what stays away is asked for again by the timer
+                    if not any(key in self.wanted for key in self.asked):
+                        out.append(self._requests())
+                        self.next_resend = now + 5
                 else:
                     self._set(now, "full", "%d LSA(s) held" % len(self.db))
         return out
@@ -503,8 +529,8 @@ def selftest():
         raw = head + body
         return raw[:12] + struct.pack("!H", csum(raw)) + raw[14:]
 
-    def hello(neighbours=(), every=10, dead=40, mask=MASK, rid=R):
-        body = pack4(mask) + struct.pack("!HBBI", every, 2, 1, dead) + pack4("0.0.0.0") * 2 + b"".join(pack4(n) for n in neighbours)
+    def hello(neighbours=(), every=10, dead=40, mask=MASK, rid=R, options=2, leaders=("0.0.0.0", "0.0.0.0")):
+        body = pack4(mask) + struct.pack("!HBBI", every, options, 1, dead) + b"".join(pack4(x) for x in leaders) + b"".join(pack4(n) for n in neighbours)
         return router_packet(HELLO, body, rid)
 
     def lsa(adv, links, seq=0x80000001, age=5):
@@ -551,9 +577,9 @@ def selftest():
     check("last description: loading, every LSA requested", c.state == "loading" and kinds(sends) == [(RADDR, DBD), (RADDR, LSR)]
           and len(req) == 36 and req[:12] == struct.pack("!I", 1) + pack4("10.0.0.8") + pack4("10.0.0.8"), c.state)
     sends = c.receive(101.5, RADDR, router_packet(LSU, struct.pack("!I", 2) + a + net))
-    check("part of the database arrives: acknowledged, the rest requested again", c.state == "loading"
-          and kinds(sends) == [(RADDR, ACK), (RADDR, LSR)] and parse(sends[0][1])[3] == a[:20] + net[:20]
-          and len(parse(sends[1][1])[3]) == 12, c.state)
+    check("part of the database arrives: acknowledged, the rest is still on its way", c.state == "loading"
+          and kinds(sends) == [(RADDR, ACK)] and parse(sends[0][1])[3] == a[:20] + net[:20], c.state)
+    check("what stays away is requested again after 5 s", [len(parse(p)[3]) for _d, p in c.tick(106.6) if parse(p)[0] == LSR] == [12])
     sends = c.receive(101.6, RADDR, router_packet(LSU, struct.pack("!I", 1) + b))
     check("database complete: full", c.state == "full" and kinds(sends) == [(RADDR, ACK)] and len(c.db) == 3, c.state)
     check("router LSAs are recorded in the history form", [(r["router"], r["seq"], len(r["links"])) for r in c.records]
@@ -568,7 +594,11 @@ def selftest():
     check("an older copy is acknowledged and not recorded again", kinds(sends) == [(RADDR, ACK)] and len(c.records) == 3)
     gone = lsa("10.0.0.8", [(1, "10.0.0.9", "10.1.0.0", 10)], age=3600)
     c.receive(152.0, RADDR, router_packet(LSU, struct.pack("!I", 1) + gone))
-    check("a withdrawn LSA is recorded with its age", len(c.records) == 4 and c.records[3]["age"] == 3600)
+    check("a withdrawn LSA is recorded with its age", len(c.records) == 4 and c.records[3]["age"] == 3600 and len(c.db) == 2)
+    c.receive(152.5, RADDR, router_packet(LSU, struct.pack("!I", 1) + gone))
+    check("a repeated withdrawal is recorded once", len(c.records) == 4)
+    c.receive(153.0, RADDR, router_packet(LSU, struct.pack("!I", 1) + b))
+    check("a router that comes back with the first sequence number is taken", len(c.records) == 5 and len(c.db) == 3)
     restart = c.receive(155.0, RADDR, dbd(7, 7000))
     check("the router starting over is followed: a new exchange begins", c.state == "exchange"
           and struct.unpack("!I", parse(restart[0][1])[3][4:8])[0] == 7000, c.state)
@@ -666,6 +696,39 @@ def selftest():
     c.receive(2.1, RADDR, dbd(7, 1))
     c.receive(2.2, RADDR, hello([]))
     check("dropped from the router's hello: back to init", c.state == "init")
+
+    # several routers on the link: only the designated one and its backup take part in an exchange
+    c = fresh()
+    c.receive(2.0, "10.9.0.3", hello([ME], rid="10.0.0.3", leaders=(RADDR, "0.0.0.0")))
+    check("a router that is neither is passed over", c.nbr is None and c.state == "down")
+    c.receive(2.1, RADDR, hello([ME], leaders=(RADDR, "0.0.0.0")))
+    check("the designated router is joined", c.nbr == R and c.state == "exstart")
+    c.receive(3.0, RADDR, hello([ME], leaders=("10.9.0.3", "0.0.0.0")))
+    check("and left when another one takes over", c.nbr is None and c.state == "down", c.state)
+    for options in (0, 2, 8):
+        c = fresh()
+        sends = c.receive(2.0, RADDR, hello(options=options))
+        sends += c.receive(2.1, RADDR, hello([ME], options=options))
+        check("area of kind %d" % options, [parse(p)[3][6 if parse(p)[0] == HELLO else 2] for _d, p in sends] == [options, options & 2], repr(sends))
+
+    # a large database is fetched with one request at a time
+    c = fresh()
+    c.receive(2.0, RADDR, hello([ME]))
+    c.receive(2.1, RADDR, dbd(7, 1))
+    many = [lsa("10.3.%d.%d" % (i // 250, i % 250 + 1), []) for i in range(400)]
+    c.receive(2.2, RADDR, dbd(3, 2, b"".join(x[:20] for x in many[:70])))
+    for n, at in enumerate(range(70, 400, 70)):
+        sends = c.receive(2.3, RADDR, dbd(3 if at + 70 < 400 else 1, 3 + n, b"".join(x[:20] for x in many[at:at + 70])))
+    asked, queue = 0, [p for _d, p in sends if parse(p)[0] == LSR]
+    while queue and asked < 1000:
+        body = parse(queue.pop(0))[3]
+        asked += 1
+        ids = {ip4(body[i + 4:i + 8]) for i in range(0, len(body), 12)}
+        have = [x for x in many if ip4(x[4:8]) in ids]
+        for i in range(0, len(have), 20):
+            part = have[i:i + 20]
+            queue += [p for _d, p in c.receive(3.0, RADDR, router_packet(LSU, struct.pack("!I", len(part)) + b"".join(part))) if parse(p)[0] == LSR]
+    check("400 LSAs take 5 requests", (c.state, len(c.db), asked) == ("full", 400, 5), repr((c.state, len(c.db), asked)))
 
     # malformed input never raises
     rng = random.Random(7)

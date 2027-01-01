@@ -5,7 +5,7 @@ Works offline, with no access to the routers. Standard library only.
 
 Inputs (detected from the content):
   - text of "show ip ospf database router" (Cisco IOS and FRR layouts)
-  - text of "show isis database detail" (Cisco layout)
+  - text of "show isis database detail" (Cisco IOS and FRR layouts)
   - a snapshot saved by this tool with --save
   - an LSA log: one JSON object per line, as written by
     "sniffer.py --lsdb-out", which records every Router LSA seen on the wire
@@ -146,12 +146,7 @@ class Topology(object):
         if dead_exact:
             # a named interface kills that one link in both directions: the
             # forward edge by its label, the reverse edge that pairs with it
-            kept = []
-            for src, dst, metric, label in alive:
-                if (src, dst, label) in dead_exact:
-                    continue
-                kept.append((src, dst, metric, label))
-            alive = self._drop_unpaired_reverse(kept, alive)
+            alive = self._without_links([e for e in alive if (e[0], e[1], e[3]) in dead_exact], alive)
         back = set((dst, src) for src, dst, _m, _l in alive)
         adj = {}
         for src, dst, metric, label in alive:
@@ -163,31 +158,23 @@ class Topology(object):
         return adj
 
     @staticmethod
-    def _drop_unpaired_reverse(kept, before):
-        """After removing one direction of a parallel link, remove one reverse
-        edge too so the pair counts stay equal."""
-        def count(edges):
-            table = {}
-            for src, dst, _m, _l in edges:
-                table[(src, dst)] = table.get((src, dst), 0) + 1
-            return table
-        now, was = count(kept), count(before)
-        out = []
-        excess = {}
-        for (src, dst), n in was.items():
-            lost = n - now.get((src, dst), 0)
-            if lost:
-                still = now.get((dst, src), 0)
-                target = was.get((dst, src), 0) - lost
-                if still > target >= 0:
-                    excess[(dst, src)] = still - target
-        for edge in kept:
-            key = (edge[0], edge[1])
-            if excess.get(key):
-                excess[key] -= 1
-                continue
-            out.append(edge)
-        return out
+    def _without_links(dead, edges):
+        """Remove the given edges and, for each, the edge of the same link in
+        the other direction. Of several parallel links that is the one whose
+        interface address is nearest: both ends of a link share a subnet."""
+        def distance(a, b):
+            try:
+                return int(ipaddress.ip_address(a)) ^ int(ipaddress.ip_address(b))
+            except ValueError:
+                return 0  # silent-ok: unnumbered links carry no address to compare; any one of them is taken
+        left = [e for e in edges if e not in dead]
+        before = [(e[0], e[1]) for e in edges]
+        for src, dst, _metric, label in dead:
+            back = [e for e in left if (e[0], e[1]) == (dst, src)]
+            # an end that was named itself, or a link reported by one side only, leaves nothing to remove
+            if back and len(back) > before.count((src, dst)) - sum(1 for e in dead if (e[0], e[1]) == (src, dst)):
+                left.remove(min(back, key=lambda e: (distance(e[3], label), e[3])))
+        return left
 
     def one_way(self):
         have = set((s, d) for s, d, _m, _l in self.edges)
@@ -208,7 +195,10 @@ RE_LINK = re.compile(r"^\s*Link connected to:\s*(.+?)\s*$")
 RE_ID = re.compile(r"^\s*\(Link ID\)[^:]*:\s*(\S+)")
 RE_DATA = re.compile(r"^\s*\(Link Data\)[^:]*:\s*(\S+)")
 RE_METRIC = re.compile(r"^\s*TOS 0 Metrics?:\s*(\d+)")
-RE_LSP = re.compile(r"^(\S+)\.([0-9A-Fa-f]{2})-([0-9A-Fa-f]{2})\s*\*?\s+0x[0-9A-Fa-f]+")
+# FRR adds the length of the packet before the sequence number; behind the checksum stands the remaining lifetime
+RE_LSP = re.compile(r"^(\S+)\.([0-9A-Fa-f]{2})-([0-9A-Fa-f]{2})\s*\*?\s+(?:\d+\s+)?0x[0-9A-Fa-f]+(?:\s+0x[0-9A-Fa-f]+\s+(\d+))?")
+RE_IS_FRR = re.compile(r"^\s*(?:Extended|IS) Reachability:\s*(\S+)\.([0-9A-Fa-f]{2}) \(Metric: (\d+)\)")
+RE_IP_FRR = re.compile(r"^\s*(?:Extended IP|IPv6|IP) Reachability:\s*(\S+) \(Metric: (\d+)\)")
 RE_IS = re.compile(r"^\s*Metric:\s*(\d+)\s+IS(?:-Extended)?\s+(\S+)\.([0-9A-Fa-f]{2})\s*$")
 RE_IP = re.compile(r"^\s*Metric:\s*(\d+)\s+IP(?:v6)?(?:-[A-Za-z]+)?\s+(\S+?)(?:\s+(\d+\.\d+\.\d+\.\d+))?\s*$")
 RE_HOST = re.compile(r"^\s*Hostname:\s*(\S+)")
@@ -326,6 +316,9 @@ def parse_isis_text(text):
         m = RE_LSP.match(raw)
         if m:
             base, pseudo = m.group(1), m.group(2)
+            if m.group(4) and int(m.group(4)) == 0:
+                cur = None  # expired: the router or its lan is being removed
+                continue
             if pseudo == "00":
                 cur = base
                 topo.node(cur)["seen"] = True
@@ -340,8 +333,9 @@ def parse_isis_text(text):
             topo.nodes[clean(cur)]["name"] = clean(m.group(1))
             continue
         m = RE_IS.match(raw)
-        if m:
-            metric, base, pseudo = int(m.group(1)), m.group(2), m.group(3)
+        frr = RE_IS_FRR.match(raw)
+        if m or frr:
+            metric, base, pseudo = (int(m.group(1)), m.group(2), m.group(3)) if m else (int(frr.group(3)), frr.group(1), frr.group(2))
             if pseudo == "00":
                 far = base
                 topo.node(far)
@@ -351,13 +345,15 @@ def parse_isis_text(text):
             topo.add_edge(cur, far, metric, "")
             continue
         m = RE_IP.match(raw)
-        if m:
-            spec = m.group(2) if not m.group(3) else "%s/%s" % (m.group(2), m.group(3))
+        frr = RE_IP_FRR.match(raw)
+        if m or frr:
+            metric = int(m.group(1) if m else frr.group(2))
+            spec = frr.group(1) if frr else m.group(2) if not m.group(3) else "%s/%s" % (m.group(2), m.group(3))
             try:
                 prefix = str(ipaddress.ip_network(spec, strict=False))
             except ValueError:
                 raise TopoError("line %d: %r is not a network prefix" % (lineno, clean(spec)))
-            topo.nodes[clean(cur)]["prefixes"][prefix] = int(m.group(1))
+            topo.nodes[clean(cur)]["prefixes"][prefix] = metric
     if not topo.nodes:
         raise TopoError("no LSP found: expected the output of 'show isis database detail'")
     return topo
@@ -1134,6 +1130,26 @@ def selftest():
             except SystemExit as exc:
                 code = exc.code
         return code, out.getvalue(), err.getvalue()
+
+    # two links between x and y: each goes down as a whole, whichever end is named
+    two = links_to_topology([
+        {"router": "10.0.0.1", "links": [{"type": "p2p", "id": "10.0.0.2", "data": "10.1.1.1", "metric": 1},
+                                         {"type": "p2p", "id": "10.0.0.2", "data": "10.1.2.1", "metric": 2}]},
+        {"router": "10.0.0.2", "links": [{"type": "p2p", "id": "10.0.0.1", "data": "10.1.2.2", "metric": 20},
+                                         {"type": "p2p", "id": "10.0.0.1", "data": "10.1.1.2", "metric": 10}]}])
+    for named, left in ((("10.0.0.1", "10.0.0.2", "10.1.1.1"), (2, 20)), (("10.0.0.2", "10.0.0.1", "10.1.1.2"), (2, 20)),
+                        (("10.0.0.1", "10.0.0.2", "10.1.2.1"), (1, 10)), (("10.0.0.2", "10.0.0.1", "10.1.2.2"), (1, 10))):
+        adj = two.usable(fail_links=[named])
+        check("one of two links fails in both directions, named by %s" % named[2],
+              ([m for _d, m, _l in adj["10.0.0.1"]], [m for _d, m, _l in adj["10.0.0.2"]]) == ([left[0]], [left[1]]), repr(adj))
+    frr = ("Area lab:\nIS-IS Level-2 link-state database:\nLSP ID                  PduLen  SeqNumber   Chksum  Holdtime  ATT/P/OL\n"
+           "r1.00-00             *    113   0x00000005  0x9a7b    1003    0/0/0\n  Protocols Supported: IPv4, IPv6\n  Hostname: r1\n"
+           "  Extended Reachability: r2.00 (Metric: 7)\n  Extended IP Reachability: 10.0.0.1/32 (Metric: 3)\n  IPv6 Reachability: 2001:db8::1/128 (Metric: 4)\n"
+           "r2.00-00                  90   0x00000004  0x1a7b     903    0/0/0\n  Hostname: r2\n  Extended Reachability: r1.00 (Metric: 9)\n"
+           "r3.00-00                  90   0x00000004  0x0000       0    0/0/0\n  Hostname: r3\n  Extended Reachability: r1.00 (Metric: 1)\n")
+    got = parse_isis_text(frr)
+    check("is-is in the frr layout, and an expired entry is left out", sorted(got.edges) == [("r1", "r2", 7, ""), ("r2", "r1", 9, "")]
+          and got.nodes["r1"]["prefixes"] == {"10.0.0.1/32": 3, "2001:db8::1/128": 4} and "r3" not in got.nodes, repr((got.edges, got.nodes)))
 
     # A ladder of six routers:  a - b - c
     #                           |   |   |      every rung and rail has cost 10,

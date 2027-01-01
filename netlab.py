@@ -49,15 +49,12 @@ Examples:
 Exit status: 0 normally, 1 for a run-time error, 2 for a usage error.
 """
 import argparse
-import contextlib
 import html
-import io
 import ipaddress
 import json
 import os
 import re
 import secrets
-import socket
 import subprocess
 import sys
 import threading
@@ -120,12 +117,27 @@ def real_astart(argv):
 
 # ------------------------------------------------------------------ the model
 
+def left_out(plan):
+    """What the plan asks for and the lab does not build, as short texts."""
+    used = []
+    for what, keys in (("nodes", ("static", "neighbor_policy", "redistribute", "default_originate", "vrfs", "dhcp_pools",
+                                  "lldp", "l3vpn", "labeled_unicast", "sixpe", "evpn", "sr_mpls", "srv6")), ("links", ("vlan", "vrf", "vrrp", "dhcp_relay", "bfd", "lag", "ldp"))):
+        for item in (plan[what].values() if isinstance(plan[what], dict) else plan[what]):
+            for key in keys:
+                value = item.get(key)
+                if any(value.values()) if isinstance(value, dict) else value:
+                    used.append(key)
+    return sorted(set(used))
+
+
 def lab_model(plan):
     """A serialisable description of the lab, derived from a netplan plan. Every
     address is a string here; ipaddress objects are not stored."""
     name = plan["name"]
     if not RE_NAME.match(name):
         raise LabError("plan name %r is not usable" % clean(name))
+    if plan["igp"] not in ("ospf", "none"):
+        raise LabError("the lab runs BIRD, which has no %s; set igp to ospf or none" % clean(plan["igp"]))
     ns_prefix = "nl-" + name + "-"
     model = {"name": name, "ns_prefix": ns_prefix, "base": RUN_BASES[0],
              "dir": RUN_BASES[0] + "/" + name, "igp": plan["igp"], "bgp": plan["bgp"],
@@ -141,6 +153,7 @@ def lab_model(plan):
         model["nodes"][nm] = {"ns": ns_prefix + nm, "router_id": node["router_id"],
                               "as": node["as"], "loopback": [str(a) for a in node["loopback"]],
                               "interfaces": ifaces}
+    model["left_out"] = left_out(plan)
     for link in plan["links"]:
         entry = {"index": link["index"], "lan": bool(link["lan"]), "cost": link["cost"],
                  "ends": [[m, i] for m, i in link["ends"]],
@@ -232,8 +245,16 @@ def bird_config(model, node_name):
            'log "%s/%s.log" all;' % (model["dir"], node_name),
            "protocol device {", "    scan time 5;", "}",
            "protocol kernel {", "    ipv4 {", "        export all;", "    };", "    persist;", "}"]
+    if model["bgp"] != "none":      # BGP announces the loopbacks; the links stay with the interior protocol
+        out += ["protocol direct {", "    ipv4;", '    interface "lo";', "}"]
+
+    def symbol(name):
+        """BIRD names hold letters, digits and underscores only; the position keeps them apart."""
+        plain = re.sub(r"[^A-Za-z0-9_]", "_", name)
+        return name if plain == name else "%s_%d" % (plain, model["order"].index(name) + 1)
+    announce = "        export where source ~ [ RTS_DEVICE, RTS_BGP ];"
     if model["igp"] == "ospf":
-        out += ["protocol ospf v2 ospf4 {", "    ipv4 {", "        import all;", "        export all;",
+        out += ["protocol ospf v2 ospf4 {", "    ipv4 {", "        import all;", "        export none;",
                 "    };", "    area 0 {", '        interface "lo" {', "            stub;", "        };"]
         for iface in node["interfaces"]:
             out += ['        interface "%s" {' % iface["name"], "            cost %d;" % iface["cost"],
@@ -245,10 +266,10 @@ def bird_config(model, node_name):
             if other == node_name:
                 continue
             peer = model["nodes"][other]
-            out += ["protocol bgp ibgp_%s {" % other,
+            out += ["protocol bgp ibgp_%s {" % symbol(other),
                     "    local %s as %d;" % (ip_only(node["loopback"][0]), node["as"]),
                     "    neighbor %s as %d;" % (ip_only(peer["loopback"][0]), peer["as"]),
-                    "    ipv4 {", "        import all;", "        export all;",
+                    "    ipv4 {", "        import all;", announce,
                     "        next hop self;", "    };", "}"]
     elif model["bgp"] == "ebgp":
         for iface in node["interfaces"]:
@@ -257,38 +278,33 @@ def bird_config(model, node_name):
                 if other == node_name:
                     continue
                 far = model["nodes"][other]["interfaces"][_iface_pos(model, other, oidx)]
-                out += ["protocol bgp ebgp_%s_%s {" % (iface["name"], other),
+                out += ["protocol bgp ebgp_%s_%s {" % (iface["name"], symbol(other)),
                         "    local as %d;" % node["as"],
                         "    neighbor %s as %d;" % (ip_only(far["addresses"][0]), model["nodes"][other]["as"]),
-                        "    ipv4 {", "        import all;", "        export all;", "    };", "}"]
+                        "    ipv4 {", "        import all;", announce, "    };", "}"]
     return "\n".join(out) + "\n"
 
 
 def fail_commands(model, a, b, up):
-    """Set the link between two nodes down (up=False) or up (up=True), both ends."""
-    link = _link_between(model, a, b)
+    """Set the links between two nodes down (up=False) or up (up=True), both ends.
+    Several direct links go together; a shared LAN is taken only without one."""
     state = "up" if up else "down"
     cmds = []
-    for nm, idx in link["ends"]:
-        if nm in (a, b):
-            cmds.append(["ip", "-n", model["nodes"][nm]["ns"], "link", "set", "eth%d" % idx, state])
+    for link in _links_between(model, a, b):
+        for nm, idx in link["ends"]:
+            if nm in (a, b):
+                cmds.append(["ip", "-n", model["nodes"][nm]["ns"], "link", "set", "eth%d" % idx, state])
     return cmds
 
 
-def _link_between(model, a, b):
-    if a not in model["nodes"]:
-        raise LabError("no node called %r in this lab" % clean(a))
-    if b not in model["nodes"]:
-        raise LabError("no node called %r in this lab" % clean(b))
-    members = None
-    for link in model["links"]:
-        names = [m for m, _i in link["ends"]]
-        if a in names and b in names:
-            members = link
-            break
-    if members is None:
+def _links_between(model, a, b):
+    for name in (a, b):
+        if name not in model["nodes"]:
+            raise LabError("no node called %r in this lab" % clean(name))
+    shared = [link for link in model["links"] if a != b and {a, b} <= {m for m, _i in link["ends"]}]
+    if not shared:
         raise LabError("there is no link between %s and %s" % (a, b))
-    return members
+    return [link for link in shared if not link["lan"]] or shared
 
 
 def firewall_command(model, node_name, rule):
@@ -487,11 +503,17 @@ def parse_route_get(text):
 
 
 def parse_proto(text):
+    """Who put the route there: of all matching routes the one with the longest prefix counts."""
+    best = (-1, "?")
     for line in text.splitlines():
-        if line.strip():
+        if line.strip() and not line[0].isspace():
+            words = line.split()
+            dest = words[1] if words[0] in ("blackhole", "unreachable", "prohibit") and len(words) > 1 else words[0]
+            size = 0 if dest == "default" else int(dest.split("/")[1]) if re.search(r"/\d+\Z", dest) else 128
             m = re.search(r"\bproto (\S+)", line)
-            return m.group(1) if m else "?"
-    return "?"
+            if size > best[0]:
+                best = (size, m.group(1) if m else "?")
+    return best[1]
 
 
 def address_owner(model):
@@ -561,6 +583,7 @@ class Lab(object):
                 conf = "%s/%s.conf" % (model["dir"], nm)
                 sock = "%s/%s.ctl" % (model["dir"], nm)
                 pidf = "%s/%s.pid" % (model["dir"], nm)
+                self.run(["rm", "-f", pidf])    # one left by a broken start would name another process
                 self.astart(["ip", "netns", "exec", ns, "bird", "-c", conf, "-s", sock, "-P", pidf])
                 started.append(nm)
                 pids[nm] = self._wait_pid(pidf)
@@ -586,7 +609,7 @@ class Lab(object):
             return True
         rc, out, _e = self.run(["ip", "netns", "list"])
         for line in out.decode("utf-8", "replace").splitlines():
-            if line.strip().startswith(self.model["ns_prefix"]):
+            if line.split()[:1] and line.split()[0] in {n["ns"] for n in self.model["nodes"].values()}:
                 return True
         return False
 
@@ -653,7 +676,7 @@ class Lab(object):
         model = self.model
         rc, out, _e = self.run(["ip", "netns", "list"])
         namespaces = sorted(t.strip().split()[0] for t in out.decode("utf-8", "replace").splitlines()
-                            if t.strip() and t.strip().split()[0].startswith(model["ns_prefix"]))
+                            if t.strip() and t.split()[0] in {n["ns"] for n in model["nodes"].values()})
         report = {"name": model["name"], "namespaces": namespaces,
                   "links": [], "routers": {}}
         for link in model["links"]:
@@ -866,7 +889,7 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
             pair = value.split(",")
             if len(pair) != 2 or pair[0] not in nodes or pair[1] not in nodes:
                 raise LabError("link %r is not a link in this lab" % clean(value))
-            _link_between(model, pair[0], pair[1])
+            _links_between(model, pair[0], pair[1])
             return pair[0], pair[1]
 
         lab = self.server.lab
@@ -1002,6 +1025,8 @@ def run(args):
     if args.cmd == "up":
         model = read_plan(args.plan)
         lab = Lab(model)
+        if model["left_out"]:
+            print("note: in the plan, but not built here: %s" % ", ".join(model["left_out"]), file=sys.stderr)
         pids = lab.up()
         print("lab %s is up: %d routers, state in %s" % (model["name"], len(pids), model["dir"]))
         return 0
@@ -1225,7 +1250,7 @@ def selftest():
         'log "/run/netlab/ex/r1.log" all;\n'
         "protocol device {\n    scan time 5;\n}\n"
         "protocol kernel {\n    ipv4 {\n        export all;\n    };\n    persist;\n}\n"
-        "protocol ospf v2 ospf4 {\n    ipv4 {\n        import all;\n        export all;\n    };\n"
+        "protocol ospf v2 ospf4 {\n    ipv4 {\n        import all;\n        export none;\n    };\n"
         "    area 0 {\n        interface \"lo\" {\n            stub;\n        };\n"
         "        interface \"eth1\" {\n            cost 10;\n            type pointopoint;\n"
         "            hello 1;\n            dead 4;\n        };\n    };\n}\n")
@@ -1246,6 +1271,23 @@ def selftest():
     ecfg = bird_config(lab_model(netplan.build_plan(ebgp_plan)), "r1")
     check("ebgp config", "protocol bgp ebgp_eth1_r2 {" in ecfg and "local as 65001;" in ecfg
           and "neighbor 10.1.0.1 as 65002;" in ecfg, ecfg)
+
+    # the loopbacks reach BGP without an interior protocol, and every name is one BIRD accepts
+    odd = {"name": "ex", "pools": ebgp_plan["pools"], "igp": "none", "bgp": "ebgp", "links": [["r-1", "r_1"], ["r-1", "r_1"], ["r_1", "r3"]],
+           "nodes": [{"name": "r-1", "as": 65001}, {"name": "r_1", "as": 65002}, {"name": "r3", "as": 65003}]}
+    oplan = netplan.build_plan(odd)
+    omodel = lab_model(oplan)
+    ocfg = [bird_config(omodel, n) for n in omodel["order"]]
+    names = re.findall(r"(?m)^protocol bgp (\S+) \{", ocfg[1])
+    check("names in the bird configuration", names == ["ebgp_eth1_r_1_1", "ebgp_eth2_r_1_1", "ebgp_eth3_r3"], repr(names))
+    check("loopbacks are announced", all("protocol direct {\n    ipv4;\n    interface \"lo\";\n}" in c and "RTS_DEVICE" in c for c in ocfg), ocfg[0])
+    check("two links between two nodes fail together", len(fail_commands(omodel, "r-1", "r_1", up=False)) == 4
+          and len(fail_commands(omodel, "r_1", "r3", up=False)) == 2)
+    check("a plan with is-is is refused", _raises(lambda: lab_model(netplan.build_plan(dict(EX_PLAN, igp="isis")))))
+    check("nothing is left out of a plain plan", omodel["left_out"] == [] == ex["left_out"], repr(omodel["left_out"]))
+    extra = netplan.build_plan(dict(EX_PLAN, nodes=[{"name": "r1", "static": [{"prefix": "192.0.2.0/24", "via": "10.1.0.1"}]}, "r2"],
+                                    links=[{"nodes": ["r1", "r2"], "vlan": 7, "bfd": True}]))
+    check("what the lab does not build is named", lab_model(extra)["left_out"] == ["bfd", "static", "vlan"], repr(lab_model(extra)["left_out"]))
 
     # -- the read-only exec allow-list
     check("exec ping", validate_exec(ex, "r1", ["ping", "-c", "2", "10.0.0.2"])
@@ -1338,6 +1380,9 @@ def selftest():
     check("parse proto", parse_proto("10.0.0.3 proto bird metric 32\n") == "bird"
           and parse_proto("10.1.0.0/31 dev eth1 proto kernel src 10.1.0.0\n") == "kernel")
 
+    check("parse proto takes the route that counts", parse_proto("default via 10.1.0.1 dev eth1 proto static\n10.0.0.0/8 dev eth1 proto kernel\n"
+          "10.0.0.3 proto bird metric 32\n\tnexthop via 10.1.0.1 dev eth1 weight 1\n") == "bird")
+
     # -- state round trip and down removal list
     sq = lab_model(netplan.build_plan(SQ_PLAN))
     fake = FakeWSL()
@@ -1358,6 +1403,12 @@ def selftest():
           repr(fake.namespaces))
     check("down stops its own BIRD processes and nothing whose ID was reused", sorted(fake.killed) == ["111", "222", "333"],
           repr(fake.killed))
+
+    near = FakeWSL()
+    near.namespaces = {"nl-sq-2-r1"}
+    check("a lab with a similar name is another lab", not Lab(sq, near)._is_up() and Lab(sq, near).status()["namespaces"] == [])
+    near.namespaces = {"nl-sq-r2"}
+    check("a lab that is there is seen", Lab(sq, near)._is_up())
 
     bad_state = json.loads(json.dumps(loaded))
     bad_state["nodes"]["r1"]["ns"] = "not-our-prefix-r1"

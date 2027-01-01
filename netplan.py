@@ -132,6 +132,14 @@ def whole(value, low, high, what):
     return value
 
 
+def sequence(entry, before, step, high, what):
+    """The sequence number of an entry: the given one, or one step behind the last."""
+    seq = whole(entry.get("seq", (before[-1]["seq"] if before else 0) + step), 1, high, what)
+    if any(e["seq"] == seq for e in before):
+        raise PlanError("%s %d is used twice" % (what, seq))
+    return seq
+
+
 def one_of(value, choices, what):
     if value not in choices:
         raise PlanError("%s must be one of %s" % (what, ", ".join(choices)))
@@ -189,7 +197,7 @@ def build_policy(doc):
         for e in entries:
             if not isinstance(e, dict):
                 raise PlanError("prefix list %s: each entry is an object" % name)
-            seq = whole(e.get("seq", 5), 1, 4294967295, "prefix list %s seq" % name)
+            seq = sequence(e, out, 5, 4294967295, "prefix list %s seq" % name)
             action = one_of(e.get("action", "permit"), ("permit", "deny"), "prefix list %s action" % name)
             net = a_prefix(e.get("prefix"), "prefix list %s prefix" % name)
             if version is None:
@@ -203,6 +211,11 @@ def build_policy(doc):
                     whole(val, net.prefixlen, net.max_prefixlen, "prefix list %s %s" % (name, label))
             if ge is not None and le is not None and ge > le:
                 raise PlanError("prefix list %s: ge %d is greater than le %d" % (name, ge, le))
+            # routers want length < ge <= le; the same meaning without the equal cases
+            if ge == net.prefixlen:
+                ge, le = None, net.max_prefixlen if le is None else le
+            if le == net.prefixlen:
+                le = None
             out.append({"seq": seq, "action": action, "net": net, "ge": ge, "le": le})
         policy["prefix_lists"][name] = {"version": version, "entries": out}
 
@@ -245,7 +258,7 @@ def build_policy(doc):
         for c in clauses:
             if not isinstance(c, dict):
                 raise PlanError("route map %s: each clause is an object" % name)
-            seq = whole(c.get("seq", 10), 1, 65535, "route map %s seq" % name)
+            seq = sequence(c, out, 10, 65535, "route map %s seq" % name)
             action = one_of(c.get("action", "permit"), ("permit", "deny"), "route map %s action" % name)
             match = c.get("match") or {}
             setc = c.get("set") or {}
@@ -588,6 +601,8 @@ def build_plan(doc):
             virtual = an_address(vrrp["virtual"], "link %d vrrp virtual" % n)
             if virtual.version != 4 or virtual not in nets[0]:
                 raise PlanError("link %d vrrp virtual %s is not inside the LAN subnet %s" % (n, virtual, nets[0]))
+            if virtual in (nets[0].network_address, nets[0].broadcast_address) or int(virtual) - int(nets[0].network_address) <= len(members):
+                raise PlanError("link %d vrrp virtual %s is the network, the broadcast or a node's own address" % (n, virtual))
             prios = vrrp.get("priorities") or {}
             if not isinstance(prios, dict):
                 raise PlanError("link %d vrrp priorities must map a node name to a number" % n)
@@ -631,7 +646,7 @@ def build_plan(doc):
         elif bgp == "ebgp":
             reachable = set()
             for iface in node["interfaces"]:
-                for other, _idx in links[iface["link"] - 1]["ends"]:
+                for other, _idx in links[iface["link"] - 1]["ends"] if not iface["vrf"] else ():
                     if other != node_name:
                         reachable.add(other)
         else:
@@ -733,10 +748,10 @@ def static_lines(node, style):
     return lines
 
 
-def redistribute_lines(node, target):
+def redistribute_lines(node, target, before="", behind=""):
     lines = []
     for item in node["redistribute"][target]:
-        text = " redistribute %s" % item["protocol"]
+        text = " redistribute %s%s%s" % (before, item["protocol"], behind)
         if item["route_map"]:
             text += " route-map %s" % item["route_map"]
         lines.append(text)
@@ -790,6 +805,8 @@ def services_lines(node, style):
         return []
     lines = []
     for p in node["dhcp_pools"]:
+        if p["default_router"]:  # or the pool would offer the router's own address to a client
+            lines.append("ip dhcp excluded-address %s" % p["default_router"])
         lines.append("ip dhcp pool %s" % p["name"])
         lines.append(" network %s %s" % (p["network"].network_address, p["network"].netmask))
         if p["default_router"]:
@@ -841,7 +858,7 @@ def render_config(plan, node_name, style="frr"):
                     lines.append(" ip ospf network point-to-point")
             return lines
         if igp == "isis":
-            lines = [" ip router isis %s" % tag]
+            lines = [" ip router isis %s" % tag] + ([" ipv6 router isis %s" % tag] if v6 else [])
             if not loopback:
                 lines.append(" isis metric %d" % cost)
                 if p2p:
@@ -849,9 +866,16 @@ def render_config(plan, node_name, style="frr"):
             return lines
         return []
 
-    def ospf6_lines(addresses):
+    def ospf6_lines(addresses, cost=None, p2p=False):
+        """OSPFv3 with the same cost and network type, so that both versions take the same paths."""
         if v6_ospf and any(a.version == 6 for a in addresses):
-            return [" ipv6 ospf6 area 0" if style == "frr" else " ipv6 ospf 1 area 0"]
+            word = "ospf6" if style == "frr" else "ospf"
+            lines = [" ipv6 ospf6 area 0" if style == "frr" else " ipv6 ospf 1 area 0"]
+            if cost is not None:
+                lines.append(" ipv6 %s cost %d" % (word, cost))
+            if p2p:
+                lines.append(" ipv6 %s network point-to-point" % word)
+            return lines
         return []
 
     def ripng_ios_lines(addresses):
@@ -876,10 +900,11 @@ def render_config(plan, node_name, style="frr"):
     def bfd_igp_lines(iface):
         if not iface["bfd"]:
             return []
+        timers = [" bfd interval 300 min_rx 300 multiplier 3"] if style == "ios" else []  # no session without them on ios
         if igp == "ospf":
-            return [" ip ospf bfd"]
+            return timers + [" ip ospf bfd"]
         if igp == "isis":
-            return [" isis bfd"]
+            return timers + [" isis bfd"]
         raise PlanError("bfd on the igp is generated for ospf and is-is only, not %s" % igp)
 
     def vrrp_lines(iface):
@@ -912,6 +937,8 @@ def render_config(plan, node_name, style="frr"):
         return [" segment-routing on",
                 " segment-routing prefix %s/32 index %d" % (node["loopback"][0].ip, node["sr_mpls"]["index"])]
 
+    if style == "ios" and v6:
+        out += ["ipv6 unicast-routing", "!"]
     out += ["interface %s" % loname(style)] + address_lines(node["loopback"]) + igp_lines(0, False, True) \
         + ospf6_lines(node["loopback"]) + ripng_ios_lines(node["loopback"]) + ["!"]
     for iface in node["interfaces"]:
@@ -921,7 +948,7 @@ def render_config(plan, node_name, style="frr"):
         routed = []
         if not iface["vrf"]:
             routed += igp_lines(iface["cost"], not iface["lan"], False)
-            routed += ospf6_lines(iface["addresses"]) + ripng_ios_lines(iface["addresses"])
+            routed += ospf6_lines(iface["addresses"], iface["cost"], not iface["lan"]) + ripng_ios_lines(iface["addresses"])
             routed += bfd_igp_lines(iface) + ldp_lines(iface)
         routed += vrrp_lines(iface) + relay_lines(iface)
         if iface["lag"]:
@@ -931,6 +958,8 @@ def render_config(plan, node_name, style="frr"):
             out += ["interface %s" % ifname(style, iface["index"]),
                     " channel-group %d mode active" % iface["lag"], " no shutdown", "!"]
             continue
+        if iface["vlan"] and style == "ios":  # the subinterface is down as long as its parent is
+            out += ["interface %s" % ifname(style, iface["index"]), " no shutdown", "!"]
         out += ["interface %s" % iface_name(iface), " description %s" % iface["description"]]
         if iface["vlan"] and style == "ios":
             out.append(" encapsulation dot1Q %d" % iface["vlan"])
@@ -940,14 +969,22 @@ def render_config(plan, node_name, style="frr"):
     if igp == "ospf":
         block = ["router ospf" if style == "frr" else "router ospf 1",
                  " %srouter-id %s" % ("ospf " if style == "frr" else "", node["router_id"])]
-        block += redistribute_lines(node, "igp")
+        if node["sr_mpls"]:
+            block.append(" capability opaque")  # segment routing travels in opaque LSAs
+        block += redistribute_lines(node, "igp", "", " subnets" if style == "ios" else "")
         if node["default_originate"]["igp"]:
-            block.append(" default-information originate")
+            own = any(r["net"].prefixlen == 0 and r["net"].version == 4 for r in node["static"])
+            # without a default route of its own the router would announce nothing
+            block.append(" default-information originate" + ("" if own else " always"))
         block += sr_mpls_lines()
         out += block + ["!"]
     elif igp == "isis":
         block = ["router isis %s" % tag, " net %s" % net_id, " is-type level-2-only"]
-        block += redistribute_lines(node, "igp")
+        if style == "ios":
+            block.append(" metric-style wide")  # the narrow style ends at 63
+            block += redistribute_lines(node, "igp", "", " level-2")
+        else:
+            block += redistribute_lines(node, "igp", "ipv4 ", " level-2")
         block += sr_mpls_lines()
         out += block + ["!"]
     elif igp == "rip":
@@ -979,6 +1016,12 @@ def render_config(plan, node_name, style="frr"):
             out += ["ipv6 router ospf 1", " router-id %s" % node["router_id"], "!"]
     if bgp != "none":
         out += ["router bgp %d" % node["as"], " bgp router-id %s" % node["router_id"]]
+        if style == "frr" and bgp == "ebgp":
+            # frr exchanges nothing with another AS until both directions carry a policy, unless told so
+            out.append(" no bgp ebgp-requires-policy")
+        policy = plan["policy"]
+        sends = style == "ios" and (policy["community_lists"] or any(
+            "community" in c["set"] for clauses in policy["route_maps"].values() for c in clauses))
         neighbors = []
         if bgp == "ibgp":
             for other in plan["order"]:
@@ -987,6 +1030,8 @@ def render_config(plan, node_name, style="frr"):
         else:
             for iface in node["interfaces"]:
                 link = plan["links"][iface["link"] - 1]
+                if iface["vrf"]:
+                    continue  # its far end cannot be reached from the global table
                 for other, other_index in link["ends"]:
                     if other != node_name:
                         far = plan["nodes"][other]["interfaces"][other_index - 1]["addresses"][0].ip
@@ -998,7 +1043,9 @@ def render_config(plan, node_name, style="frr"):
                 out.append(" neighbor %s update-source %s" % (addr, loname(style)))
             pol = node["neighbor_policy"].get(peer, {})
             if pol.get("bfd"):
-                out.append(" neighbor %s bfd" % addr)
+                out.append(" neighbor %s %sbfd" % (addr, "fall-over " if style == "ios" else ""))
+            if sends:
+                out.append(" neighbor %s send-community" % addr)
             if "in" in pol:
                 out.append(" neighbor %s route-map %s in" % (addr, pol["in"]))
             if "out" in pol:
@@ -1115,9 +1162,13 @@ def snapshot(plan):
         node = plan["nodes"][name]
         prefixes = {str(a.network): 0 for a in node["loopback"] if a.version == 4}
         for iface in node["interfaces"]:
+            if iface["vrf"]:
+                continue
             prefixes[str(iface["addresses"][0].network)] = iface["cost"]
         nodes[node["router_id"]] = {"name": name, "kind": "router", "prefixes": prefixes, "areas": ["0.0.0.0"], "seen": True}
     for link in plan["links"]:
+        if link["vrf"]:
+            continue  # no routing protocol runs there
         ends = [(plan["nodes"][m]["router_id"], str(plan["nodes"][m]["interfaces"][i - 1]["addresses"][0].ip))
                 for m, i in link["ends"]]
         if link["lan"]:
@@ -1447,10 +1498,11 @@ def selftest():
           repr(pool_use(plan)))
     frr = render_config(plan, "r2", "frr")
     check("frr configuration", "interface eth1\n description to r1\n ip address 10.1.0.1/31\n ipv6 address 2001:db8:1::1/127\n"
-          " ip ospf area 0\n ip ospf cost 10\n ip ospf network point-to-point\n ipv6 ospf6 area 0\n no shutdown\n" in frr
+          " ip ospf area 0\n ip ospf cost 10\n ip ospf network point-to-point\n ipv6 ospf6 area 0\n ipv6 ospf6 cost 10\n"
+          " ipv6 ospf6 network point-to-point\n no shutdown\n" in frr
           and "router ospf\n ospf router-id 10.0.0.2\n" in frr
           and " neighbor 10.0.0.1 remote-as 65000\n neighbor 10.0.0.1 update-source lo\n" in frr
-          and frr.count("remote-as") == 3 and "ip ospf cost 5\n ipv6 ospf6 area 0\n no shutdown" in frr, frr)
+          and frr.count("remote-as") == 3 and "ip ospf cost 5\n ipv6 ospf6 area 0\n ipv6 ospf6 cost 5\n no shutdown" in frr, frr)
     ios = render_config(plan, "r2", "ios")
     check("ios configuration", "interface GigabitEthernet0/1\n description to r1\n ip address 10.1.0.1 255.255.255.254\n" in ios
           and " ip ospf 1 area 0\n" in ios and "router ospf 1\n router-id 10.0.0.2\n" in ios and "line vty 0 4\n login local\n" in ios, ios)
@@ -1459,14 +1511,16 @@ def selftest():
     text = render_config(build_plan(ebgp), "r1", "frr")
     check("ebgp and is-is configuration", "router bgp 65001\n" in text and " neighbor 10.1.0.1 remote-as 65002\n" in text
           and " neighbor 10.1.0.6 remote-as 65004\n" in text and " neighbor 10.2.0.2 remote-as 65002\n" in text
-          and "router isis lab\n net 49.0001.0100.0000.0001.00\n" in text and " ip router isis lab\n isis metric 10\n" in text, text)
+          and "router isis lab\n net 49.0001.0100.0000.0001.00\n" in text and " ip router isis lab\n ipv6 router isis lab\n isis metric 10\n" in text
+          and "router-id 10.0.0.1\n no bgp ebgp-requires-policy\n" in text, text)
 
     # OSPFv3: the igp is ospf and the lab has IPv6 pools, so r2 above also runs ospf6
     check("ospf6 frr", " ip ospf area 0\n ipv6 ospf6 area 0\n!" in frr
-          and " ipv6 ospf6 area 0\n no shutdown\n!" in frr
+          and " ipv6 ospf6 cost 5\n no shutdown\n!" in frr
           and "router ospf6\n ospf6 router-id 10.0.0.2\n!" in frr, frr)
     check("ospf6 ios", " ip ospf 1 area 0\n ipv6 ospf 1 area 0\n!" in ios
-          and " ipv6 ospf 1 area 0\n no shutdown\n!" in ios
+          and " ipv6 ospf 1 area 0\n ipv6 ospf cost 10\n ipv6 ospf network point-to-point\n no shutdown\n!" in ios
+          and ios.count("ipv6 unicast-routing\n") == 1 and "ipv6 unicast-routing" not in frr
           and "ipv6 router ospf 1\n router-id 10.0.0.2\n!" in ios, ios)
     # the is-is lab has the same IPv6 pools but no ospf6, because the igp is not ospf
     check("no ospf6 when the igp is is-is", "ospf6" not in text)
@@ -1508,7 +1562,7 @@ def selftest():
     pol_frr = render_config(pol_plan, "r1", "frr")
     pol_ios = render_config(pol_plan, "r1", "ios")
     check("policy route maps, matches and sets (frr)",
-          "ip prefix-list PL-NET seq 5 permit 203.0.113.0/24 le 24\n" in pol_frr
+          "ip prefix-list PL-NET seq 5 permit 203.0.113.0/24\n" in pol_frr
           and "bgp as-path access-list AP-LOCAL permit ^$\n" in pol_frr
           and "bgp community-list standard CL-NO permit 64496:100\n" in pol_frr
           and "route-map RM-IN permit 10\n match ip address prefix-list PL-NET\n set local-preference 200\n!" in pol_frr
@@ -1518,14 +1572,28 @@ def selftest():
           "ip route 203.0.113.0/24 10.1.0.1\n" in pol_frr
           and " neighbor 10.1.0.1 route-map RM-IN in\n neighbor 10.1.0.1 route-map RM-OUT out\n" in pol_frr
           and " neighbor 10.1.0.1 default-originate\n" in pol_frr
-          and "router ospf\n ospf router-id 10.0.0.1\n redistribute connected\n default-information originate\n!" in pol_frr
+          and "router ospf\n ospf router-id 10.0.0.1\n redistribute connected\n default-information originate always\n!" in pol_frr
           and " redistribute static route-map RM-OUT\n" in pol_frr, pol_frr)
     check("policy lists and static route in ios form",
           "ip as-path access-list AP-LOCAL permit ^$\n" in pol_ios
           and "ip community-list standard CL-NO permit 64496:100\n" in pol_ios
-          and "ip prefix-list PL-NET seq 5 permit 203.0.113.0/24 le 24\n" in pol_ios
+          and "ip prefix-list PL-NET seq 5 permit 203.0.113.0/24\n" in pol_ios
           and "ip route 203.0.113.0 255.255.255.0 10.1.0.1\n" in pol_ios
-          and "router ospf 1\n router-id 10.0.0.1\n redistribute connected\n default-information originate\n!" in pol_ios, pol_ios)
+          and "router ospf 1\n router-id 10.0.0.1\n redistribute connected subnets\n default-information originate always\n!" in pol_ios
+          and " neighbor 10.1.0.1 send-community\n" in pol_ios and "send-community" not in pol_frr, pol_ios)
+    forms = {"name": "f", "pools": {"loopback": "10.0.0.0/24", "p2p": "10.1.0.0/24"}, "igp": "isis", "bgp": "none", "nodes": [
+        {"name": "r1", "redistribute": {"igp": [{"protocol": "static", "route_map": "RM"}]}, "static": [{"prefix": "0.0.0.0/0", "via": "10.1.0.1"}]}, "r2"],
+        "links": [{"nodes": ["r1", "r2"], "cost": 500, "vlan": 7}],
+        "policy": {"prefix_lists": {"PL": [{"prefix": "10.0.0.0/8", "ge": 8}, {"prefix": "192.0.2.0/24", "ge": 25, "le": 30}, {"prefix": "0.0.0.0/0", "ge": 0, "le": 0}]},
+                   "route_maps": {"RM": [{"match": {"prefix_list": "PL"}}, {"action": "deny"}]}}}
+    got = {st: render_config(build_plan(forms), "r1", st) for st in ("frr", "ios")}
+    check("is-is redistribution and metrics", " redistribute ipv4 static level-2 route-map RM\n" in got["frr"]
+          and " metric-style wide\n redistribute static level-2 route-map RM\n" in got["ios"], repr(got))
+    check("entries without a number keep their order", "seq 5 permit 10.0.0.0/8 le 32\nip prefix-list PL seq 10 permit 192.0.2.0/24 ge 25 le 30\n"
+          "ip prefix-list PL seq 15 permit 0.0.0.0/0\nroute-map RM permit 10\n" in got["frr"] and "route-map RM deny 20\n" in got["frr"], got["frr"])
+    check("the parent of a subinterface is up (ios)", "interface GigabitEthernet0/1\n no shutdown\n!\ninterface GigabitEthernet0/1.7\n" in got["ios"], got["ios"])
+    own = render_config(build_plan(dict(forms, igp="ospf", nodes=[dict(forms["nodes"][0], default_originate={"igp": True}), "r2"])), "r1", "frr")
+    check("a default route of its own is announced while it exists", " default-information originate\n" in own, own)
 
     def pol_rejects(label, want, mutate):
         doc = json.loads(json.dumps(pol_lab))
@@ -1536,6 +1604,8 @@ def selftest():
         except PlanError as exc:
             check("policy rejects: " + label, want in str(exc), str(exc))
 
+    pol_rejects("a sequence number used twice", "seq 7 is used twice",
+                lambda d: d["policy"]["prefix_lists"].update(PX=[{"seq": 7, "prefix": "10.0.0.0/8"}, {"seq": 7, "prefix": "11.0.0.0/8"}]))
     pol_rejects("a route map that matches an undefined prefix list", "not defined in policy",
                 lambda d: d["policy"]["route_maps"]["RM-IN"][0]["match"].update({"prefix_list": "NOPE"}))
     pol_rejects("a neighbour policy that names an undefined route map", "not defined in policy",
@@ -1659,7 +1729,8 @@ def selftest():
         check("vrrp and bfd (%s)" % st,
               " vrrp 1 ip 10.2.0.254\n vrrp 1 priority 110\n no shutdown\n" in cfg
               and " ip ospf bfd\n" in cfg
-              and " neighbor 10.2.0.2 bfd\n" in cfg and " neighbor 10.1.0.1 bfd\n" in cfg, cfg)
+              and all(" neighbor %s %sbfd\n" % (x, "fall-over " if st == "ios" else "") in cfg for x in ("10.2.0.2", "10.1.0.1"))
+              and ((" bfd interval 300 min_rx 300 multiplier 3\n ip ospf bfd\n" in cfg) is (st == "ios")), cfg)
     svc_lab = {"name": "lab", "pools": {"loopback": "10.0.0.0/24", "p2p": "10.1.0.0/24", "lan": "10.2.0.0/16"},
                "igp": "ospf", "bgp": "none",
                "nodes": [{"name": "r1", "lldp": True,
@@ -1771,7 +1842,7 @@ def selftest():
     evpn_plan = build_plan(evpn_lab)
     evpn_frr = render_config(evpn_plan, "r1", "frr")
     check("segment routing mpls prefix sid (frr)",
-          "router ospf\n ospf router-id 10.0.0.1\n segment-routing on\n"
+          "router ospf\n ospf router-id 10.0.0.1\n capability opaque\n segment-routing on\n"
           " segment-routing prefix 10.0.0.1/32 index 1\n!" in evpn_frr, evpn_frr)
     check("evpn l2vpn address family with advertise-all-vni (frr)",
           " address-family l2vpn evpn\n  neighbor 10.0.0.2 activate\n  advertise-all-vni\n exit-address-family\n" in evpn_frr, evpn_frr)

@@ -8,8 +8,8 @@ The input is a YAML document placed on a grid. Top-level keys:
   title         text, subText, author, company, date, version, color, fill,
                 stroke, type ("box" or "bar"), heightPercentage
   icons         a mapping; each key is the default label. Per icon: x and y as
-                grid coordinates (an absolute integer, or "+n" / "-n" measured
-                from the previous icon), w and h in grid cells (default 1), text,
+                grid coordinates (an absolute integer, or "+n" / "-n" in quotes,
+                measured from the previous icon), w and h in grid cells (default 1), text,
                 color, fill, stroke, iconFamily and icon (shown as a small
                 caption, as no icon artwork is bundled), textLocation
   notes         a mapping; each note: x, y, w, h, text, color, fill, stroke,
@@ -89,8 +89,9 @@ class DrawError(Exception):
 
 
 def clean(text):
-    """Keep printable ASCII only. Text comes from a file and reaches the SVG."""
-    return "".join(ch for ch in str(text) if 32 <= ord(ch) < 127)
+    """Without control characters, which an SVG file may not hold. Letters of
+    every language stay."""
+    return "".join(ch for ch in str(text) if ch.isprintable())
 
 
 def esc(text):
@@ -157,40 +158,44 @@ class YamlReader(object):
         return out
 
     @staticmethod
-    def _strip_comment(raw):
-        in_s = in_d = False
-        for i, c in enumerate(raw):
-            if in_s:
-                if c == "'":
-                    in_s = False
-            elif in_d:
-                if c == '"':
-                    in_d = False
-            elif c == "'":
-                in_s = True
-            elif c == '"':
-                in_d = True
-            elif c == "#" and (i == 0 or raw[i - 1] in " \t"):
+    def _outside_quotes(text):
+        """(position, character) of everything that is not in quotes. A quote
+        opens a string only where a value or key begins; in "Bob's router" it
+        is a letter like any other."""
+        quote, begins, i = "", True, 0
+        while i < len(text):
+            c = text[i]
+            if quote:
+                if (c == "\\" and quote == '"') or (c == "'" == quote and text[i + 1:i + 2] == "'"):
+                    i += 1      # an escaped character, or a doubled quote that stands for one
+                elif c == quote:
+                    quote = ""
+                    begins = False
+            elif begins and c in "'\"":
+                quote = c
+            else:
+                yield i, c
+                if c in "[{,":
+                    begins = True
+                elif c in " \t":
+                    begins = begins or text[i - 1] in ":-" and i > 0
+                else:
+                    begins = c == "-" and begins
+            i += 1
+
+    @classmethod
+    def _strip_comment(cls, raw):
+        for i, c in cls._outside_quotes(raw):
+            if c == "#" and (i == 0 or raw[i - 1] in " \t"):
                 return raw[:i]
         return raw
 
     # -- the colon that separates a key from its value, at bracket depth zero
-    @staticmethod
-    def _map_colon(content):
+    @classmethod
+    def _map_colon(cls, content):
         depth = 0
-        in_s = in_d = False
-        for i, c in enumerate(content):
-            if in_s:
-                if c == "'":
-                    in_s = False
-            elif in_d:
-                if c == '"':
-                    in_d = False
-            elif c == "'":
-                in_s = True
-            elif c == '"':
-                in_d = True
-            elif c in "[{":
+        for i, c in cls._outside_quotes(content):
+            if c in "[{":
                 depth += 1
             elif c in "]}":
                 depth -= 1
@@ -258,6 +263,12 @@ class YamlReader(object):
                 raise DrawError("line %d: a block scalar ('%s') is not supported"
                                 % (line.lineno, rest[0]))
             child, nxt = self._children(lines, i, indent)
+            if rest == "" and not child:
+                # the items of a sequence may stand as far left as their key
+                while nxt < len(lines) and (lines[nxt].indent > indent or lines[nxt].indent == indent
+                                            and self._seq_marker(lines[nxt].content)):
+                    nxt += 1
+                child = lines[i + 1:nxt]
             if rest == "":
                 value = self._block(child) if child else None
             else:
@@ -434,7 +445,10 @@ class YamlReader(object):
         if pos < len(s) and s[pos] == "]":
             return items, pos + 1
         while True:
+            at = pos
             value, pos = self._flow_node(s, pos, lineno)
+            if s[self._skip_ws(s, at)] not in "'\"[{" and ": " in s[at:pos]:
+                raise DrawError("line %d: put a 'key: value' pair inside a flow sequence in braces" % lineno)
             items.append(value)
             pos = self._skip_ws(s, pos)
             if pos >= len(s):
@@ -553,6 +567,12 @@ def _num(value, where, default=None):
         return default
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DrawError("%s must be a number" % where)
+    return _finite(value, where)
+
+
+def _finite(value, where):
+    if not abs(value) <= 1e6:
+        raise DrawError("%s is too large" % where)
     return float(value)
 
 
@@ -561,7 +581,7 @@ def _rel(value, prev, where):
     if isinstance(value, bool):
         raise DrawError("%s must be a coordinate" % where)
     if isinstance(value, (int, float)):
-        return float(value)
+        return _finite(value, where)
     if isinstance(value, str) and re.match(r"^[-+]\d+(?:\.\d+)?$", value.strip()):
         if prev is None:
             raise DrawError("%s uses a relative coordinate but there is no previous icon" % where)
@@ -692,6 +712,8 @@ def build(doc, warnings=None):
         if not gname:
             raise DrawError("group %d has no name" % idx)
         gname = clean(str(gname))
+        if gname in model.groups:
+            raise DrawError("group %r is defined twice" % gname)
         members = entry.get("members") or []
         if not isinstance(members, list) or not members:
             raise DrawError("group %r has no members" % gname)
@@ -848,7 +870,8 @@ class Geometry(object):
         self.title_h = 0.0
         if model.title:
             total = self.rows * self.cell_h + self.mt + self.mb
-            self.title_h = max(44.0, min(160.0, model.title["heightPercentage"] / 100.0 * (total + 400.0)))
+            share = max(0.0, min(50.0, model.title["heightPercentage"])) / 100.0     # of the whole picture
+            self.title_h = max(62.0 if model.title["subText"] else 44.0, share / (1.0 - share) * total)
         self.width = self.ml + self.columns * self.cell_w + self.mr
         self.height = self.title_h + self.mt + self.rows * self.cell_h + self.mb
 
@@ -933,8 +956,12 @@ def _render_groups(model, geo, out):
         out.append('<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="10" fill="%s" '
                    'stroke="%s" stroke-width="1.5" stroke-dasharray="4,4" opacity="0.9"/>'
                    % (x, y, w, h, esc(group["fill"]), esc(group["stroke"])))
-        out.append('<text x="%.1f" y="%.1f" font-size="13" font-weight="bold" fill="%s">%s</text>'
-                   % (x + 8, y + 18, esc(group["color"]), esc(group["name"])))
+        loc = group["textLocation"]
+        anchor = _text_anchor(loc)
+        ty = y + h - 8 if "bottom" in loc.lower() else y + h / 2 if loc.lower().startswith(("center", "middle")) else y + 18
+        out.append('<text x="%.1f" y="%.1f" font-size="13" font-weight="bold" fill="%s" text-anchor="%s">%s</text>'
+                   % ({"start": x + 8, "middle": x + w / 2, "end": x + w - 8}[anchor], ty, esc(group["color"]), anchor,
+                      esc(group["name"])))
 
 
 def _endpoint_centers(model, geo, ref):
@@ -1058,18 +1085,23 @@ def _render_notes(model, geo, out):
         out.append('<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="4" fill="%s" '
                    'stroke="%s" stroke-width="1.2"/>'
                    % (x + 6, y + 6, max(8.0, w - 12), max(8.0, h - 12), esc(nt["fill"]), esc(nt["stroke"])))
-        out.append('<text x="%.1f" y="%.1f" font-size="12" fill="%s" text-anchor="middle">%s</text>'
-                   % (x + w / 2, y + h / 2, esc(nt["color"]), esc(nt["text"])))
+        anchor = _text_anchor(nt["xAlign"])
+        ty = y + {"top": 22, "bottom": h - 14}.get(nt["yAlign"].lower(), h / 2)
+        out.append('<text x="%.1f" y="%.1f" font-size="12" fill="%s" text-anchor="%s">%s</text>'
+                   % ({"start": x + 14, "middle": x + w / 2, "end": x + w - 14}[anchor], ty, esc(nt["color"]), anchor,
+                      esc(nt["text"])))
 
 
 # ------------------------------------------------------------- file handling
 
 def read_text(path):
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        with open(path, "r", encoding="utf-8-sig") as fh:
             text = fh.read()
     except OSError as exc:
         raise DrawError("cannot read %s: %s" % (path, exc.strerror or exc))
+    except UnicodeDecodeError:
+        raise DrawError("%s is not UTF-8 text" % path)
     if not text.strip():
         raise DrawError("%s is empty" % path)
     return text
@@ -1491,6 +1523,29 @@ def selftest():
             code, out, err = run_cli(*argv)
             check("cli: %s" % label, code == want_code and (want_text == "" or want_text in err),
                   "%r %r" % (code, err))
+
+    # -- forms of the same document that other YAML writers produce
+    for name, text, want in (
+            ("items as far left as their key", "a:\n- 1\n- b: 2\n  c: [x, y]\nd: z\n", {"a": [1, {"b": 2, "c": ["x", "y"]}], "d": "z"}),
+            ("an apostrophe inside a word", "a: Bob's router # note\nb: don't\n", {"a": "Bob's router", "b": "don't"}),
+            ("quotes, escapes and a comment", "a: \"x \\\" # y\" # z\n'k: 1': 'it''s: #1'\n", {"a": 'x " # y', "k: 1": "it's: #1"})):
+        check("yaml: " + name, parse_yaml(text) == want, repr(parse_yaml(text)))
+    base = {"diagram": {"rows": 2, "columns": 2}, "icons": {"a": {"text": "Z" + chr(0xFC) + "rich" + chr(7)}, "b": {"x": 1}}}
+    pic = render_svg(build(dict(base, title={"text": "t", "subText": "s", "heightPercentage": 30},
+                                groups=[{"name": "g", "members": ["a", "b"], "textLocation": "bottomRight"}],
+                                notes={"n": {"text": "memo", "xAlign": "right", "yAlign": "top", "w": 1}})))
+    check("letters of every language are drawn", ">Z" + chr(0xFC) + "rich</text>" in pic, pic[:200])
+    check("the places of group and note texts are used", 'text-anchor="end">g</text>' in pic and 'text-anchor="end">memo</text>' in pic)
+    height = float(re.search(r'<svg [^>]*height="([0-9.]+)"', pic).group(1))
+    bar = float(re.search(r'<rect x="0" y="0" width="[0-9.]+" height="([0-9.]+)"', pic).group(1))
+    check("the title takes its share of the height", abs(bar / height - 0.30) < 0.005, repr((bar, height)))
+    for name, doc in (("a group twice", dict(base, groups=[{"name": "g", "members": ["a"]}] * 2)),
+                      ("a coordinate without end", dict(base, icons={"a": {"x": float("inf")}}))):
+        try:
+            build(doc)
+            check("refused: " + name, False)
+        except DrawError:
+            check("refused: " + name, True)
 
     if failures:
         for item in failures:

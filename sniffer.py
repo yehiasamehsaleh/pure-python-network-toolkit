@@ -57,7 +57,7 @@ import zlib
 
 LINK_ETHERNET = 1
 LINKS_LOOPBACK = (0, 108)
-LINKS_RAW_IP = (12, 101)
+LINKS_RAW_IP = (12, 14, 101, 228, 229)
 LINK_COOKED, LINK_COOKED2 = 113, 276   # Linux "any" interface captures
 MAX_RECORD = 0x4000000  # a record length above 64 MiB means a corrupt file
 M32 = 0xFFFFFFFF
@@ -71,6 +71,7 @@ WAIT = 1.0
 RETX_WARN = 0.02       # share of data segments retransmitted
 RTT_WARN = 0.200       # median TCP handshake time, seconds
 DNS_SLOW = 0.500       # one DNS answer time, seconds
+REORDER_WINDOW = 0.003 # a gap filled this soon is reordering, when no handshake shows the round trip
 COPY_WINDOW = 0.100    # a byte-identical TCP frame this soon is a second capture
 # Flood detection, all provisional defaults that the report prints next to the
 # measured values: a one-second window at or above FLOOD_PPS packets is rated
@@ -79,7 +80,7 @@ FLOOD_PPS = 50000
 SCAN_TARGETS = 100     # distinct ports on one host, or hosts on one port, from one source
 SPIKE_FACTOR = 10      # a window this many times the running average rate
 SPIKE_FLOOR = 1000     # and at least this many packets, counts as a spike
-FRAGMENT_TTL = 30.0    # seconds an incomplete IPv4 datagram is kept
+FRAGMENT_TTL = 30.0    # seconds an incomplete fragmented datagram is kept
 # UDP services that answer a small request with a large reply, which makes
 # them usable to reflect traffic at a victim: source port -> name
 AMP_PORTS = {53: "DNS", 123: "NTP", 11211: "Memcached", 1900: "SSDP", 389: "LDAP",
@@ -195,9 +196,21 @@ def endpoint(addr, port):
 
 # ---------------------------------------------------------------- decoding
 
+class Frame(bytes):
+    """Captured bytes that also know how long the frame was on the wire: a
+    capture with a small snap length keeps only the start of each frame."""
+    wire = 0
+
+
+def frame(data, wire):
+    data = Frame(data)
+    data.wire = max(wire or 0, len(data))
+    return data
+
+
 class Reassembler(object):
-    """Puts IPv4 fragments back together so that ports and content of a
-    fragmented datagram are visible. Bounded: at most 256 datagrams in
+    """Puts IPv4 and IPv6 fragments back together so that ports and content of
+    a fragmented datagram are visible. Bounded: at most 256 datagrams in
     progress, each dropped after FRAGMENT_TTL seconds. Fragments that overlap
     discard the whole datagram, as RFC 5722 requires for IPv6 and careful
     stacks do for IPv4; an exact repeat of a fragment is ignored."""
@@ -250,8 +263,10 @@ def decode(linktype, data, reasm=None, ts=0.0):
     has an unknown link type still yields a record that says so. With a
     Reassembler, fragmented IPv4 datagrams are decoded once complete."""
     pkt = {"layers": [], "proto": "?", "src": "", "dst": "", "sport": None,
-           "dport": None, "info": "", "payload": b"", "len": len(data),
+           "dport": None, "info": "", "payload": b"", "len": getattr(data, "wire", len(data)),
            "_reasm": reasm, "_ts": ts}
+    if pkt["len"] > len(data):
+        pkt["cut"] = True
     try:
         if linktype == LINK_ETHERNET:
             _ethernet(pkt, data)
@@ -354,7 +369,8 @@ def _ipv4(pkt, data):
     pkt["info"] = "proto=%d ttl=%d len=%d" % (proto, ttl, len(body))
     if frag & 0x3FFF:
         pkt["frag"] = True
-        if pkt["_reasm"] is not None:
+        # a fragment captured only in part can never complete the datagram: show what the first one holds
+        if pkt["_reasm"] is not None and total - ihl <= len(body):
             whole = pkt["_reasm"].add((pkt["src"], pkt["dst"], ident, proto), (frag & 0x1FFF) * 8,
                                       bool(frag & 0x2000), body, pkt["_ts"])
             if whole is None:
@@ -396,10 +412,18 @@ def _ipv6(pkt, data):
             wire = wire - size if wire else None
         elif nh == 44:
             need(body, 8, "IPv6 fragment header")
-            field = struct.unpack("!H", body[2:4])[0]
+            field, head = struct.unpack("!H", body[2:4])[0], body[:8]
             nh, body = body[0], body[8:]
             wire = wire - 8 if wire else None
             pkt["frag"] = True
+            if field & 0xFFF9 and pkt["_reasm"] is not None and wire is not None and wire <= len(body):
+                whole = pkt["_reasm"].add((pkt["src"], pkt["dst"], head[4:8], "v6"), field & 0xFFF8,
+                                          bool(field & 1), body, pkt["_ts"])
+                if whole is None:
+                    pkt["info"] = "fragment offset=%d next=%d len=%d (waiting for the rest)" % (field & 0xFFF8, nh, len(body))
+                    return
+                pkt["reassembled"], body, wire = whole[1], whole[0], len(whole[0])
+                continue
             if field >> 3:
                 pkt["info"] = "fragment offset=%d next=%d len=%d" % (
                     (field >> 3) * 8, nh, len(body))
@@ -412,6 +436,8 @@ def _ipv6(pkt, data):
             return
     pkt["_wire"] = wire
     _transport(pkt, nh, body)
+    if "reassembled" in pkt:
+        pkt["info"] += " (reassembled from %d fragments)" % pkt["reassembled"]
 
 
 def _transport(pkt, proto, body):
@@ -563,7 +589,7 @@ def _tcp(pkt, data):
         info += " mss=%d" % mss
     app = None
     if payload:
-        app = _http(pkt, payload) or _tls(pkt, payload)
+        app = _http(pkt, payload) or _tls(pkt, payload) or _dns_tcp(pkt, payload)
     pkt["info"] = "%s %s" % (app, info) if app else info
 
 
@@ -683,6 +709,24 @@ def _udp(pkt, data):
             pkt["layers"].append("dhcp")
             pkt["proto"] = "DHCP"
             pkt["info"], pkt["dhcp"] = found
+
+
+def _dns_tcp(pkt, payload):
+    """A DNS message over TCP: two bytes of length, then the same message as
+    over UDP. A segment from the middle of a long answer is left alone."""
+    if 53 not in (pkt["sport"], pkt["dport"]) or len(payload) < 19:
+        return None
+    size, _ident, flags, count = struct.unpack("!HHHH", payload[:8])
+    if size < 17 or flags & 0x7840 or count != 1:
+        return None
+    try:
+        info, record = _dns(payload[2:2 + size])
+    except Short:
+        return None
+    pkt["layers"].append("dns")
+    pkt["proto"] = "DNS"
+    pkt["dns"] = record
+    return info
 
 
 def _dns_name(buf, off):
@@ -888,19 +932,20 @@ class CountMin(object):
 
 class _Dir(object):
     __slots__ = ("nxt", "holes", "last_ack", "last_win", "data", "retx", "ooo",
-                 "gaps", "zero", "keep", "dup", "syn_retx")
+                 "gaps", "zero", "keep", "dup", "syn_retx", "guess")
 
     def __init__(self):
         self.nxt = self.last_ack = self.last_win = None
         self.holes = []
         self.data = self.retx = self.ooo = self.gaps = 0
         self.zero = self.keep = self.dup = self.syn_retx = 0
+        self.guess = False       # nxt was taken from an empty segment
 
 
 class _Flow(object):
     __slots__ = ("proto", "a", "b", "pkts", "bytes", "first", "last", "dirs",
                  "syn_ts", "syn_dir", "syn_seq", "syn_count", "synack_ts",
-                 "est", "rst", "refused", "rst_est", "rtt")
+                 "est", "rst", "refused", "rst_est", "rtt", "round")
 
     def __init__(self, proto, a, b, ts):
         self.proto, self.a, self.b = proto, a, b
@@ -911,11 +956,13 @@ class _Flow(object):
 
     def new_connection(self):
         self.syn_ts = self.syn_dir = self.syn_seq = self.synack_ts = self.rtt = None
+        self.round = None        # SYN to the last ACK of the handshake: the round trip, wherever the capture was taken
         self.syn_count = 0
         self.est = self.rst = self.refused = self.rst_est = False
         for d in self.dirs:
             d.nxt = d.last_ack = d.last_win = None
             d.holes = []
+            d.guess = False
 
     def name(self, first=0):
         x, y = (self.a, self.b) if first == 0 else (self.b, self.a)
@@ -1197,6 +1244,8 @@ class Analyzer(object):
                 if flow.syn_ts is not None:
                     self._settle(flow, ts)  # the same ports start a new connection
                     flow.new_connection()
+                elif flow.dirs[0].nxt is not None or flow.dirs[1].nxt is not None:
+                    flow.new_connection()   # the earlier one began before the capture
                 flow.syn_dir, flow.syn_seq, flow.syn_count = way, seq, 1
             flow.syn_ts = ts
         elif syn and ack:
@@ -1206,6 +1255,8 @@ class Analyzer(object):
                 flow.rtt = max(0.0, ts - flow.syn_ts)
                 self._sample(self.rtts, flow.rtt)
         elif ack and flow.synack_ts is not None and way == flow.syn_dir:
+            if not flow.est:
+                flow.round = max(0.0, ts - flow.syn_ts)
             flow.est = True
         me, other = flow.dirs[way], flow.dirs[1 - way]
         seglen = plen + (1 if syn else 0) + (1 if fin else 0)
@@ -1217,17 +1268,20 @@ class Analyzer(object):
                 me.nxt = end
             else:
                 delta = sdiff(seq, me.nxt)
+                if me.guess and delta == 1:
+                    delta = 0        # the empty segment was a keep-alive, one byte behind
+                me.guess = False
                 if delta == 0:
                     me.nxt = end
                 elif delta > 0:
                     me.gaps += 1
                     if len(me.holes) < 16:
-                        me.holes.append((me.nxt, seq))
+                        me.holes.append((me.nxt, seq, ts))
                     me.nxt = end
                 else:
                     if plen == 1 and delta == -1 and not syn and not fin:
                         me.keep += 1
-                    elif self._fills_hole(me, seq, end):
+                    elif self._fills_hole(me, seq, end, ts, REORDER_WINDOW if flow.round is None else flow.round):
                         me.ooo += 1
                     elif syn:
                         me.syn_retx += 1
@@ -1236,7 +1290,9 @@ class Analyzer(object):
                     if sdiff(end, me.nxt) > 0:
                         me.nxt = end
         elif ack:
-            if me.nxt is not None and sdiff(seq, me.nxt) == -1:
+            if me.nxt is None:
+                me.nxt, me.guess = seq, True
+            elif sdiff(seq, me.nxt) == -1:
                 me.keep += 1
             elif (t["ack"] == me.last_ack and t["win"] == me.last_win
                   and other.nxt is not None and sdiff(other.nxt, t["ack"]) > 0):
@@ -1247,11 +1303,19 @@ class Analyzer(object):
             me.zero += 1
 
     @staticmethod
-    def _fills_hole(me, seq, end):
-        for i, (start, stop) in enumerate(me.holes):
+    def _fills_hole(me, seq, end, ts, window):
+        """Does this segment fill a gap so soon that it was only overtaken on
+        the way? A sender needs at least one round trip to learn of a loss, so
+        what fills the gap later than that was sent again."""
+        for i, (start, stop, since) in enumerate(me.holes):
             if sdiff(seq, stop) < 0 and sdiff(end, start) > 0:
-                del me.holes[i]
-                return True
+                rest = []
+                if sdiff(seq, start) > 0:
+                    rest.append((start, seq, since))
+                if sdiff(stop, end) > 0:
+                    rest.append((end, stop, since))
+                me.holes[i:i + 1] = rest
+                return ts - since < window
         return False
 
     def _dns(self, ts, pkt):
@@ -2108,7 +2172,7 @@ def _read_pcap(fh, path, magic4):
         index += 1
         if len(rec) < 16:
             raise PcapError("%s: record %d header is cut off" % (path, index))
-        sec, frac, incl, _orig = struct.unpack(endian + "IIII", rec)
+        sec, frac, incl, orig = struct.unpack(endian + "IIII", rec)
         if incl > MAX_RECORD:
             raise PcapError("%s: record %d claims %d bytes, file is damaged"
                             % (path, index, incl))
@@ -2116,7 +2180,7 @@ def _read_pcap(fh, path, magic4):
         if len(data) < incl:
             raise PcapError("%s: record %d is cut off (%d of %d bytes)"
                             % (path, index, len(data), incl))
-        yield sec + frac / divisor, linktype, data
+        yield sec + frac / divisor, linktype, frame(data, orig)
 
 
 def _read_pcapng(fh, path, magic4):
@@ -2154,7 +2218,7 @@ def _read_pcapng(fh, path, magic4):
         elif btype == 1:  # interface description
             if len(body) < 8:
                 raise PcapError("%s: interface description too short" % where)
-            units, off = 10 ** 6, 8
+            units, off, shift = 10 ** 6, 8, 0
             while off + 4 <= len(body):
                 code, size = struct.unpack(endian + "HH", body[off:off + 4])
                 if code == 0:
@@ -2162,10 +2226,13 @@ def _read_pcapng(fh, path, magic4):
                 if code == 9 and size == 1 and off + 5 <= len(body):
                     raw = body[off + 4]
                     units = 2 ** (raw & 0x7F) if raw & 0x80 else 10 ** raw
+                elif code == 14 and size == 8 and off + 12 <= len(body):  # seconds to add to every timestamp
+                    shift = struct.unpack(endian + "q", body[off + 4:off + 12])[0]
                 off += 4 + size + (-size % 4)
             if len(ifaces) >= 4096:
                 raise PcapError("%s: more than 4096 interfaces described, file is damaged" % where)
-            ifaces.append((struct.unpack(endian + "H", body[:2])[0], units))
+            ifaces.append((struct.unpack(endian + "H", body[:2])[0], units, shift,
+                           struct.unpack(endian + "I", body[4:8])[0]))
         elif btype in (6, 2):  # enhanced packet, and the obsolete packet block
             if len(body) < 20:
                 raise PcapError("%s: packet block too short" % where)
@@ -2179,13 +2246,15 @@ def _read_pcapng(fh, path, magic4):
             if cap > len(body) - 20:
                 raise PcapError("%s claims %d packet bytes but holds %d"
                                 % (where, cap, len(body) - 20))
-            linktype, units = ifaces[iface]
-            yield ((high << 32) | low) / units, linktype, body[20:20 + cap]
+            linktype, units, shift, _snap = ifaces[iface]
+            orig = struct.unpack(endian + "I", body[16:20])[0]
+            yield shift + ((high << 32) | low) / units, linktype, frame(body[20:20 + cap], orig)
         elif btype == 3:  # simple packet: no timestamp, first interface
             if len(body) < 4 or not ifaces:
                 raise PcapError("%s: simple packet without a described interface" % where)
             orig = struct.unpack(endian + "I", body[:4])[0]
-            yield 0.0, ifaces[0][0], body[4:4 + min(orig, len(body) - 4)]
+            cap = min(orig, ifaces[0][3] or orig, len(body) - 4)
+            yield 0.0, ifaces[0][0], frame(body[4:4 + cap], orig)
         # every other block type (name resolution, statistics, secrets,
         # custom) carries no packets and is passed over
         head = fh.read(8)
@@ -2222,7 +2291,7 @@ class PcapWriter:
         elif linktype != self.linktype:
             return ("link type %d differs from the file's link type %d"
                     % (linktype, self.linktype))
-        self.fh.write(struct.pack("<IIII", sec, usec, len(data), len(data)))
+        self.fh.write(struct.pack("<IIII", sec, usec, len(data), min(getattr(data, "wire", len(data)), M32)))
         self.fh.write(data)
         self.written += 1
         self.size += 16 + len(data)
@@ -2280,7 +2349,8 @@ class PcapngWriter(object):
             self.counts.append(0)
             self._block(1, struct.pack("<HHI", linktype, 0, 262144))
         ident = self.ifaces[linktype]
-        self._block(6, struct.pack("<IIIII", ident, micro >> 32, micro & M32, len(data), len(data)) + data)
+        self._block(6, struct.pack("<IIIII", ident, micro >> 32, micro & M32, len(data),
+                                   min(getattr(data, "wire", len(data)), M32)) + data)
         self.counts[ident] += 1
         self.written += 1
         self.last = micro
@@ -2458,7 +2528,7 @@ def capture_live(iface, session, bpf=None, duration=None):
         except KeyError:
             linktype = -1  # decode() reports it as an unsupported link type
         raw = getattr(p, "original", None) or bytes(p)
-        state["done"] = session.handle(float(p.time), linktype, raw)
+        state["done"] = session.handle(float(p.time), linktype, frame(raw, getattr(p, "wirelen", None)))
 
     options = {"iface": iface, "prn": on_packet, "store": False,
                "stop_filter": lambda p: state["done"]}
@@ -2974,6 +3044,17 @@ def selftest():
     check("ipv4 fragment", r == "IPv4   192.0.2.1 -> 192.0.2.2 fragment offset=800 proto=6 len=20", r)
     r = d(eth(0x86DD, v6(0, bytes([17, 0, 0, 0, 0, 0, 0, 0]) + udp(7, 9, b"ab"))))
     check("ipv6 extension header", r == "UDP    [2001:db8::1]:7 -> [2001:db8::2]:9 len=2", r)
+    message = dns(0x0100, name)
+    r = decode(1, eth(0x0800, v4(6, tcp(40001, 53, 0x18, struct.pack("!H", len(message)) + message))))
+    check("dns over tcp", r["proto"] == "DNS" and r["info"].startswith("query A example.com id=0x1234 [ACK,PSH]"), r["info"])
+    check("other data on port 53 stays tcp", decode(1, eth(0x0800, v4(6, tcp(53, 40001, 0x18, b"x" * 40))))["proto"] == "TCP")
+    parts, join = udp(7, 9, b"ab" * 20), Reassembler()
+    piece6 = [v6(44, bytes([17, 0]) + struct.pack("!HI", at | more, 77) + parts[at:at + 24]) for at, more in ((24, 0), (0, 1))]
+    r = [describe(decode(1, eth(0x86DD, x), join, 1.0)) for x in piece6]
+    check("ipv6 fragments are put together", "waiting for the rest" in r[0]
+          and r[1] == "UDP    [2001:db8::1]:7 -> [2001:db8::2]:9 len=40 (reassembled from 2 fragments)", repr(r))
+    r = decode(1, eth(0x0800, v4(17, parts, frag=0x2000))[:50], Reassembler())
+    check("a fragment captured in part shows its ports", r["dport"] == 9, describe(r))
     chain = b"".join(bytes([0, 0, 0, 0, 0, 0, 0, 0]) for _ in range(9))
     r = decode(1, eth(0x86DD, v6(0, chain + udp(7, 53, b"ab"))))
     check("ipv6 long extension chain is reported, ports not guessed",
@@ -3110,6 +3191,22 @@ def selftest():
     rep, f = analyse(lossy)
     check("duplicate acks", rep["tcp"]["duplicate_acks"] == 3 and rep["tcp"]["gaps"] == 1
           and rep["tcp"]["retransmissions"] == 0, repr(rep["tcp"]))
+    # a capture beside the receiver never sees the lost segment, only the gap and, a round trip or more later, its second copy
+    rep, f = analyse(lossy + [seg(0.7, True, PSH, 201, 501, b"a" * 100), seg(0.71, False, ACK, 501, 601)])
+    check("a gap filled after a round trip is a retransmission", rep["tcp"]["retransmissions"] == 1
+          and rep["tcp"]["out_of_order"] == 0 and "tcp.retransmissions" in f, repr(rep["tcp"]))
+    rep, f = analyse(shake + [seg(0.2, True, PSH, 301, 501, b"b" * 100), seg(0.201, True, PSH, 101, 501, b"a" * 100),
+                              seg(0.202, True, PSH, 201, 501, b"a" * 100)])
+    check("two segments overtaken by one", rep["tcp"]["out_of_order"] == 2 and rep["tcp"]["retransmissions"] == 0, repr(rep["tcp"]))
+    for start in (50, 90000):
+        rep, f = analyse([seg(0.0, True, PSH, 1000, 501, b"a" * 9), seg(0.1, False, ACK, 501, 1009), seg(5.0, True, SYN, start, 0),
+                          seg(5.05, False, SYN | ACK, 7, start + 1), seg(5.06, True, PSH, start + 1, 8, b"b" * 9)])
+        check("a new connection on used ports is not loss", not any(
+            rep["tcp"][k] for k in ("gaps", "retransmissions", "syn_retransmissions", "out_of_order")), repr(rep["tcp"]))
+    rep, f = analyse([seg(0.0, False, ACK, 501, 101), seg(0.1, False, PSH, 601, 101, b"b" * 100)])
+    check("a gap behind an empty segment is seen", rep["tcp"]["gaps"] == 1, repr(rep["tcp"]))
+    rep, f = analyse([seg(0.0, False, ACK, 500, 101), seg(0.1, False, PSH, 501, 101, b"b" * 100)])
+    check("a capture that begins with a keep-alive shows no gap", rep["tcp"]["gaps"] == 0, repr(rep["tcp"]))
     rep, f = analyse(shake + [seg(0.2, True, ACK, 101, 501), seg(0.3, True, ACK, 101, 501)])
     check("repeated ack with nothing outstanding is not a duplicate ack", rep["tcp"]["duplicate_acks"] == 0, repr(rep["tcp"]))
     rep, f = analyse(shake + [seg(0.2, False, ACK, 501, 101, win=0)])
@@ -3320,6 +3417,27 @@ def selftest():
             check(label, False, "no exception")
         except Exception as got:
             check(label, type(got) is want or (want is OSError and type(got) is OSError), repr(got))
+
+    # ---- a small snap length: sizes are those on the wire, in the report and in a saved file
+    with tempfile.TemporaryDirectory() as folder:
+        cut = [os.path.join(folder, n) for n in ("a.pcap", "b.pcap", "c.pcapng")]
+        with open(cut[0], "wb") as fh:
+            fh.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 60, 1))
+            for at in range(3):
+                fh.write(struct.pack("<IIII", at, 0, 60, 1000) + data[:60])
+        for source, target in ((cut[0], cut[1]), (cut[1], cut[2])):
+            code, out, err = run("-r", source, "-w", target, "--stats", "-q")
+            check("size on the wire", code == 0 and "3000 bytes" in out, out + err)
+        check("size on the wire is kept in files", [(len(x[2]), x[2].wire) for x in read_capture(cut[2])] == [(60, 1000)] * 3)
+        with open(os.path.join(folder, "d.pcapng"), "wb") as fh:
+            for kind, body in ((0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1)),
+                               (1, struct.pack("<HHIHHqHH", 1, 0, 30, 14, 8, 1000, 0, 0)),
+                               (3, struct.pack("<I", 90) + data[:30] + b"\0\0")):
+                fh.write(struct.pack("<II", kind, len(body) + 12) + body + struct.pack("<I", len(body) + 12))
+            body = struct.pack("<IIIII", 0, 0, 2000000, 4, 4) + b"abcd"
+            fh.write(struct.pack("<II", 6, len(body) + 12) + body + struct.pack("<I", len(body) + 12))
+        got = [(x[0], len(x[2]), x[2].wire) for x in read_capture(os.path.join(folder, "d.pcapng"))]
+        check("pcapng snap length and time offset", got == [(0.0, 30, 90), (1002.0, 4, 4)], repr(got))
 
     # ---- OSPF: hello parameters and router LSAs
     def ospf(kind, router, body, area="0.0.0.0"):

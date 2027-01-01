@@ -28,11 +28,11 @@ With no option, everything except tcp-info, queues and rules is shown.
 --json prints the data as JSON.
 
 How the data is obtained: on Linux by running "ip -j", "ss", "tc" and by reading
-/proc/net/snmp and /proc/net/netstat; on Windows by running the PowerShell
+/proc/net/snmp, /proc/net/snmp6 and /proc/net/netstat; on Windows by running the PowerShell
 cmdlets Get-NetIPAddress, Get-NetRoute, Find-NetRoute, Get-NetNeighbor,
-Get-NetTCPConnection, Get-NetUDPEndpoint, Get-NetAdapter and
-Get-NetAdapterStatistics, and by running "netstat -s" for the protocol counters
-(Get-NetTCPStatistics and Get-NetUDPStatistics are used instead when present).
+Get-NetTCPConnection and Get-NetAdapter, by asking .NET for the traffic of each
+interface, and by running "netstat" for the bound sockets and the protocol counters.
+The metric of a Windows route includes that of its interface, as the system adds both.
 Nothing is changed. Programs owned by other users are named only when this runs
 with administrator rights.
 
@@ -67,7 +67,9 @@ class HostError(Exception):
 
 
 def clean(value):
-    return "".join(c if 32 <= ord(c) < 127 else "." for c in str(value))
+    """Control characters become dots; letters of every language stay, since
+    Windows names interfaces in the language of the system."""
+    return "".join(c if c.isprintable() else "." for c in str(value))
 
 
 def run_program(cmd, timeout=60):
@@ -101,27 +103,32 @@ PS = {
     "addr": "Get-NetIPAddress | ForEach-Object { [pscustomobject]@{ifname=$_.InterfaceAlias; family=\"$($_.AddressFamily)\"; "
             "address=$_.IPAddress; prefixlen=[int]$_.PrefixLength} }",
     "route": "Get-NetRoute | ForEach-Object { [pscustomobject]@{dst=$_.DestinationPrefix; gateway=$_.NextHop; "
-             "ifname=$_.InterfaceAlias; metric=[int]$_.RouteMetric} }",
+             "ifname=$_.InterfaceAlias; metric=[int]$_.RouteMetric + [int]$_.InterfaceMetric} }",
     "neigh": "Get-NetNeighbor | ForEach-Object { [pscustomobject]@{address=$_.IPAddress; lladdr=$_.LinkLayerAddress; "
              "state=\"$($_.State)\"; ifname=$_.InterfaceAlias} }",
     "sockets": "$n=@{}; Get-Process | ForEach-Object { $n[[int]$_.Id]=$_.ProcessName }; "
-               "@(Get-NetTCPConnection -State Listen | ForEach-Object { [pscustomobject]@{proto='tcp'; local=$_.LocalAddress; "
-               "port=[int]$_.LocalPort; pid=[int]$_.OwningProcess; program=$n[[int]$_.OwningProcess]} }) + "
-               "@(Get-NetUDPEndpoint | ForEach-Object { [pscustomobject]@{proto='udp'; local=$_.LocalAddress; "
-               "port=[int]$_.LocalPort; pid=[int]$_.OwningProcess; program=$n[[int]$_.OwningProcess]} })",
-    "links": "$s=@{}; Get-NetAdapterStatistics | ForEach-Object { $s[$_.Name]=$_ }; Get-NetAdapter | ForEach-Object { "
+               # netstat, because the cmdlets leave out some sockets: Get-NetUDPEndpoint names only one of several
+               # programs on a port. A listening TCP socket is known by its far end, the word for it is translated.
+               "netstat -ano | ForEach-Object { if ($_ -match "
+               "'^\\s*(TCP|UDP)\\s+(\\S+):(\\d+)\\s+(?:(?:0\\.0\\.0\\.0|\\[::\\]):0\\s+\\S+|\\*:\\*)\\s+(\\d+)\\s*$') { "
+               "[pscustomobject]@{proto=$Matches[1].ToLower(); local=$Matches[2].Trim([char[]]'[]'); "
+               "port=[int]$Matches[3]; pid=[int]$Matches[4]; program=$n[[int]$Matches[4]]} } }",
+    # the statistics of the system itself: some network drivers give none to Get-NetAdapterStatistics
+    "links": "$s=@{}; [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | ForEach-Object { "
+             "$s[$_.Name]=$_.GetIPStatistics() }; Get-NetAdapter | ForEach-Object { "
              "$x=$s[$_.Name]; [pscustomobject]@{ifname=$_.Name; state=\"$($_.Status)\"; mtu=[int]$_.MtuSize; "
-             "speed=\"$($_.LinkSpeed)\"; rx_bytes=[long]$x.ReceivedBytes; tx_bytes=[long]$x.SentBytes; "
-             "rx_packets=[long]$x.ReceivedUnicastPackets; tx_packets=[long]$x.SentUnicastPackets; "
-             "rx_errors=[long]$x.ReceivedPacketErrors; tx_errors=[long]$x.OutboundPacketErrors; "
-             "rx_dropped=[long]$x.ReceivedDiscardedPackets; tx_dropped=[long]$x.OutboundDiscardedPackets} }",
+             "speed=\"$($_.LinkSpeed)\"; rx_bytes=[long]$x.BytesReceived; tx_bytes=[long]$x.BytesSent; "
+             "rx_packets=[long]$x.UnicastPacketsReceived + [long]$x.NonUnicastPacketsReceived; "
+             "tx_packets=[long]$x.UnicastPacketsSent + [long]$x.NonUnicastPacketsSent; "
+             "rx_errors=[long]$x.IncomingPacketsWithErrors; tx_errors=[long]$x.OutgoingPacketsWithErrors; "
+             "rx_dropped=[long]$x.IncomingPacketsDiscarded; tx_dropped=[long]$x.OutgoingPacketsDiscarded} }",
 }
 
 
 def powershell(script, what):
     exe = "powershell" if os.name == "nt" else "pwsh"
     text = run_program([exe, "-NoProfile", "-NonInteractive", "-Command",
-                        "$ErrorActionPreference='Stop'; @(%s) | ConvertTo-Json -Compress -Depth 3" % script])
+                        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; @(%s) | ConvertTo-Json -Compress -Depth 3" % script])
     return as_list(text, what)
 
 
@@ -150,8 +157,16 @@ def linux_addr(rows):
 
 
 def linux_route(rows):
-    return [normalise("route", {"dst": r.get("dst"), "gateway": r.get("gateway", ""), "ifname": r.get("dev"),
-                                "metric": r.get("metric", 0)}) for r in rows]
+    """One record per next hop. A route that discards packets shows its kind in
+    place of the gateway; a gateway of the other family stands under 'via'."""
+    out = []
+    for r in rows:
+        for hop in r.get("nexthops") or [r]:
+            kind = r.get("type", "unicast")
+            gateway = hop.get("gateway") or (hop.get("via") or {}).get("host") or ("" if kind == "unicast" else kind)
+            out.append(normalise("route", {"dst": r.get("dst"), "gateway": gateway, "ifname": hop.get("dev"),
+                                           "metric": r.get("metric", 0)}))
+    return out
 
 
 def linux_neigh(rows):
@@ -215,7 +230,7 @@ def linux_route_get(dest):
     if not rows:
         raise HostError("no route to %s" % dest)
     r = rows[0]
-    return normalise("route_get", {"dst": dest, "source": r.get("prefsrc", ""), "gateway": r.get("gateway", ""),
+    return normalise("route_get", {"dst": dest, "source": r.get("prefsrc", ""), "gateway": r.get("gateway") or (r.get("via") or {}).get("host", ""),
                                    "ifname": r.get("dev", "")})
 
 
@@ -232,7 +247,7 @@ FIELDS = {
     "route_get": (("dst", str), ("source", str), ("gateway", str), ("ifname", str)),
 }
 KEYS = {"addr": ("ifname", "address"), "route": ("dst", "gateway", "ifname"), "neigh": ("address", "ifname"),
-        "sockets": ("proto", "local", "port"), "links": ("ifname",)}
+        "sockets": ("proto", "local", "port", "program"), "links": ("ifname",)}
 COUNTERS = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped")
 
 # Host-wide protocol counters kept in a snapshot, in a fixed order.
@@ -279,6 +294,7 @@ def normalise(section, row):
 
 def collect(section):
     rows = windows_section(section) if os.name == "nt" else linux_section(section)
+    rows = list({tuple(r.values()): r for r in rows}.values())     # a program can open the same socket many times
     return sorted(rows, key=lambda r: [str(r[k]) for k in KEYS[section]])
 
 
@@ -459,12 +475,26 @@ def counters_from_table(table):
             "listen_overflows": get("TcpExt", "ListenOverflows"), "listen_drops": get("TcpExt", "ListenDrops")}
 
 
+def add_ipv6(counters, text):
+    """Linux counts UDP, ICMP and IP of version 6 in a file of their own; TCP holds both."""
+    six = dict(line.split()[:2] for line in text.splitlines() if len(line.split()) >= 2)
+    for name, label in (("udp_in", "Udp6InDatagrams"), ("udp_out", "Udp6OutDatagrams"), ("udp_in_errors", "Udp6InErrors"),
+                        ("udp_no_ports", "Udp6NoPorts"), ("ip_in_discards", "Ip6InDiscards"),
+                        ("ip_out_discards", "Ip6OutDiscards"), ("icmp_in", "Icmp6InMsgs"), ("icmp_out", "Icmp6OutMsgs")):
+        if counters.get(name) is not None and to_int(six.get(label)) is not None:
+            counters[name] += to_int(six[label])
+    return counters
+
+
 def linux_counters():
     text = read_file("/proc/net/snmp") + "\n" + read_file("/proc/net/netstat")
     table, truncated = parse_columns(text)
     for prefix in truncated:
         print("note: the %s counters had names but no values and were left out" % prefix, file=sys.stderr)
-    return normalise_counters(counters_from_table(table)), "/proc/net/snmp and /proc/net/netstat"
+    counters = counters_from_table(table)
+    if os.path.exists("/proc/net/snmp6"):       # absent when IPv6 is switched off
+        add_ipv6(counters, read_file("/proc/net/snmp6"))
+    return normalise_counters(counters), "/proc/net/snmp, snmp6 and netstat"
 
 
 # English labels of the netstat -s sections. The output is localized; a label in
@@ -556,8 +586,10 @@ def parse_tcp_metrics(line, record):
     """Fill a connection record from an ss -i continuation line. Keys appear as
     'key:value' or, for the rates, as a bare word followed by its value."""
     tokens = line.split()
-    if tokens and ":" not in tokens[0] and not tokens[0].endswith("bps"):
-        record["cc"] = clean(tokens[0])
+    # the options of the connection stand in front of the name of the congestion control
+    lead = [t for t in tokens if t not in ("ts", "sack", "ecn", "ecnseen", "fastopen")]
+    if lead and ":" not in lead[0] and not lead[0].endswith("bps"):
+        record["cc"] = clean(lead[0])
     index = 0
     while index < len(tokens):
         token = tokens[index]
@@ -775,6 +807,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.selftest:
         return selftest()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")    # a terminal without some letter shows a question mark
     try:
         if args.diff:
             lines = diff(load_snapshot(args.diff[0]), load_snapshot(args.diff[1]))
@@ -784,6 +818,8 @@ def main(argv=None):
                 print("\n".join(lines) if lines else "no difference")
             return 0
         if args.watch is not None:
+            if not 0 < args.watch <= 86400 or (args.count is not None and args.count < 1):
+                parser.error("--watch takes more than 0 and at most 86400 seconds, --count at least 1")
             return run_watch(args.watch, args.count)
         if args.queues:
             if os.name == "nt":
@@ -916,6 +952,23 @@ def selftest():
         and left == ["something else entirely"], repr((got, left)))
 
     # Windows: the shapes the PowerShell snippets emit, including one object alone and nothing at all
+    got = linux_route([{"dst": "192.0.2.0/24", "metric": 5, "nexthops": [{"gateway": "10.5.0.2", "dev": "e1", "weight": 1},
+                                                                         {"gateway": "10.5.0.3", "dev": "e2", "weight": 2}]},
+                       {"type": "blackhole", "dst": "198.51.100.0/24"},
+                       {"dst": "203.0.113.0/24", "via": {"family": "inet6", "host": "fe80::1"}, "dev": "e1"}])
+    check("linux routes with several next hops, without one, and with one of the other family",
+          [(r["dst"], r["gateway"], r["ifname"], r["metric"]) for r in got] == [
+              ("192.0.2.0/24", "10.5.0.2", "e1", 5), ("192.0.2.0/24", "10.5.0.3", "e2", 5),
+              ("198.51.100.0/24", "blackhole", "", 0), ("203.0.113.0/24", "fe80::1", "e1", 0)], repr(got))
+    got = add_ipv6({"udp_in": 5, "udp_out": None, "icmp_in": 1, "tcp_segs_in": 7}, "Udp6InDatagrams   \t10\nIcmp6InMsgs  \t2\nUdp6OutDatagrams 3\n")
+    check("linux counters of both IP versions", got == {"udp_in": 15, "udp_out": None, "icmp_in": 3, "tcp_segs_in": 7}, repr(got))
+    got = new_tcp_record("ESTAB", "a:1", "b:2")
+    parse_tcp_metrics("\t ts sack ecn bbr wscale:7,7 rto:204 rtt:0.5/0.2", got)
+    check("the congestion control behind the options", got["cc"] == "bbr" and got["rto_ms"] == 204, repr(got))
+    check("letters of every language stay", clean("caff" + chr(0xE8) + chr(7)) == "caff" + chr(0xE8) + ".")
+    for argv in (["--watch", "0"], ["--watch", "-1"], ["--watch", "nan"], ["--watch", "1", "--count", "0"]):
+        check("usage: " + " ".join(argv), run(*argv)[0] == 2)
+
     check("one object is treated as a list", as_list('{"a":1}', "x") == [{"a": 1}] and as_list("", "x") == []
           and as_list('\ufeff[{"a":1}]', "x") == [{"a": 1}])
     try:
@@ -960,7 +1013,7 @@ def selftest():
         check("--diff", code == 0 and out.splitlines() == [
             "- route default 192.0.2.1 eth0",
             "~ neigh 192.0.2.1 eth0: state Reachable -> Stale",
-            "+ sockets tcp 0.0.0.0 8080",
+            "+ sockets tcp 0.0.0.0 8080 python",
             "  link eth0: received 4000 bytes, sent 400 bytes",
             "! link eth0: rx errors +3, rx dropped +7",
             "~ link eth0: mtu 1500 -> 1400"], out + err)
@@ -1176,7 +1229,7 @@ def selftest():
         check("live: --queues on Linux", code == 0 and "Queueing disciplines (" in out, out[:200] + err)
         code, out, err = run("--rules")
         check("live: --rules on Linux", code == 0 and "Routing policy rules (" in out, out[:200] + err)
-    code, out, err = run("--watch", "0", "--count", "1")
+    code, out, err = run("--watch", "0.1", "--count", "1")
     check("live: --watch runs a round with a clock time",
           code == 0 and re.search(r"\[\d\d:\d\d:\d\d\] ", out) is not None, out[:200] + err)
 

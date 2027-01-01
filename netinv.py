@@ -14,7 +14,8 @@ Commands:
                                reason for each rejection
   --export-csv KIND FILE       write one kind of record to a new CSV file
   --trace DEVICE INTERFACE     follow the cables hop by hop to the far end
-  --utilization                per prefix: addresses used, size and percent
+  --utilization                per prefix: addresses used (listed or on an
+                               interface), size and percent
   --next-vlan GROUP            the first free VLAN id in a group
   --summary                    counts of each kind of record
   --json                       print the whole inventory as JSON
@@ -46,8 +47,8 @@ place, keeping the previous file as FILE.backup.
 Example inventory (reserved documentation values):
   python netinv.py --check inventory.json
   python netinv.py --import-csv devices devices.csv --into inventory.json
-  python netinv.py --export-csv addresses out.csv < ...
-  python netinv.py --trace core1 et-0/0/1 --json inventory.json
+  python netinv.py inventory.json --export-csv addresses out.csv
+  python netinv.py inventory.json --trace core1 et-0/0/1
 
 Exit status: 0 normally, 1 when findings are reported or a file cannot be used,
 2 for a usage error.
@@ -59,6 +60,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 
@@ -88,8 +90,9 @@ class InvError(Exception):
 
 
 def clean(text):
-    """Keep printable ASCII only. Values come from files."""
-    return "".join(ch for ch in str(text) if 32 <= ord(ch) < 127)
+    """Without control characters, which could act on a terminal. Letters of
+    every language stay, or different names would become the same one."""
+    return "".join(ch for ch in str(text) if ch.isprintable())
 
 
 def csv_safe(value):
@@ -98,6 +101,11 @@ def csv_safe(value):
     if text and text[0] in "=+-@\t\r":
         return "'" + text
     return text
+
+
+def csv_plain(text):
+    """Undo csv_safe, so that an exported file can be imported again."""
+    return text[1:] if text[:1] == "'" and text[1:2] and text[1] in "=+-@\t\r" else text
 
 
 # ----------------------------------------------------------------- the model
@@ -114,6 +122,8 @@ def load(path):
             text = fh.read()
     except OSError as exc:
         raise InvError("cannot read %s: %s" % (path, exc.strerror or exc))
+    except UnicodeDecodeError:
+        raise InvError("%s is not UTF-8 text" % path)
     if not text.strip():
         raise InvError("%s is empty" % path)
     try:
@@ -130,6 +140,12 @@ def load(path):
         value = doc.get(key, [])
         if not isinstance(value, list):
             raise InvError("%s: %r must be a list" % (path, key))
+        for n, record in enumerate(value, 1):
+            if not isinstance(record, dict):
+                raise InvError("%s: entry %d of %r is not a record" % (path, n, key))
+            for name in LIST_COLUMNS & set(record):
+                if key != "addresses" and not isinstance(record[name] or [], list):
+                    raise InvError("%s: entry %d of %r: %r must be a list" % (path, n, key, name))
         inv[key] = value
     return inv
 
@@ -166,9 +182,8 @@ def save_guarded(path, inv, removing=False):
     if os.path.exists(path):
         backup = path + ".backup"
         try:
-            with open(path, "r", encoding="utf-8") as src, \
-                    open(backup, "w", encoding="utf-8", newline="\n") as dst:
-                dst.write(src.read())
+            shutil.copyfile(path, backup)
+            shutil.copymode(path, tmp)      # the temporary file is readable by its owner only
         except OSError as exc:
             os.remove(tmp)
             raise InvError("cannot write the backup %s: %s" % (backup, exc.strerror or exc))
@@ -199,12 +214,25 @@ def vrf_key(r):
     return clean(r.get("name", ""))
 
 
+def host_of(text):
+    """The address in 'ADDRESS' or 'ADDRESS/LEN'; ValueError when it is none."""
+    return ipaddress.ip_interface(str(text)).ip
+
+
 def prefix_key(r):
-    return (clean(r.get("vrf", "")), clean(r.get("prefix", "")))
+    text = clean(r.get("prefix", ""))
+    try:
+        return (clean(r.get("vrf", "")), str(ipaddress.ip_network(text, strict=False)))
+    except ValueError:
+        return (clean(r.get("vrf", "")), text)  # silent-ok: --check reports it; the text itself is its key
 
 
 def address_key(r):
-    return (clean(r.get("vrf", "")), clean(r.get("address", "")), clean(r.get("role", "")))
+    text = clean(r.get("address", ""))
+    try:
+        return (clean(r.get("vrf", "")), str(host_of(text)))
+    except ValueError:
+        return (clean(r.get("vrf", "")), text)  # silent-ok: --check reports it; the text itself is its key
 
 
 KEY_FUNCS = {"devices": device_key, "interfaces": interface_key, "cables": cable_key,
@@ -393,6 +421,8 @@ def validate(inv):
         except ValueError:
             add("prefix", label, "the prefix %r is not a valid network" % text)
             continue
+        if net in prefix_nets.get(vrf, ()):
+            add("prefix", label, "the prefix is listed twice in its VRF")
         prefix_nets.setdefault(vrf, []).append(net)
 
     # addresses: inside a prefix of the same VRF; duplicates need a shared role
@@ -421,6 +451,21 @@ def validate(inv):
                     "(%s)" % ", ".join(SHARED_ROLES))
         else:
             addr_seen[(vrf, str(host))] = role
+
+    # the addresses on interfaces: one owner each, unless the address is listed as shared
+    owner = {}
+    for (dev, name), iface in iface_names.items():
+        vrf = clean(iface.get("vrf", ""))
+        for text in iface.get("addresses") or []:
+            try:
+                host = host_of(text)
+            except ValueError:
+                continue  # silent-ok: reported with the interfaces above
+            if host.is_link_local or host.is_loopback:
+                continue
+            first = owner.setdefault((vrf, host), "%s:%s" % (dev, name))
+            if first != "%s:%s" % (dev, name) and addr_seen.get((vrf, str(host)), "").lower() not in SHARED_ROLES:
+                add("interface", "%s:%s" % (dev, name), "its address %s is also on %s" % (host, first))
     return findings
 
 
@@ -441,7 +486,7 @@ def _split_list(text):
 
 def _row_to_record(kind, row, lineno):
     """Build a record from a CSV row dict, raising ValueError on a bad field."""
-    g = lambda k: (row.get(k) or "").strip()
+    g = lambda k: csv_plain((row.get(k) or "").strip())
     if kind == "devices":
         if not g("name"):
             raise ValueError("a device row needs a name")
@@ -454,7 +499,7 @@ def _row_to_record(kind, row, lineno):
                "through": g("through"),
                "tagged_vlans": _split_list(g("tagged_vlans")),
                "addresses": _split_list(g("addresses"))}
-        rec["enabled"] = _parse_bool(g("enabled")) if g("enabled") != "" else True
+        rec["enabled"] = _parse_bool(g("enabled")) if g("enabled") != "" else None     # None: not stated
         if g("mtu"):
             mtu = int(g("mtu"))
             if not (MTU_MIN <= mtu <= MTU_MAX):
@@ -492,14 +537,17 @@ def _row_to_record(kind, row, lineno):
 def import_csv(inv, kind, path):
     """Returns (added, updated, rejected list of (lineno, reason))."""
     try:
-        with open(path, "r", encoding="utf-8", newline="") as fh:
+        with open(path, "r", encoding="utf-8-sig", newline="") as fh:    # spreadsheets put a mark in front
             text = fh.read()
     except OSError as exc:
         raise InvError("cannot read %s: %s" % (path, exc.strerror or exc))
+    except UnicodeDecodeError:
+        raise InvError("%s is not UTF-8 text; save it as 'CSV UTF-8'" % path)
     if not text.strip():
         raise InvError("%s is empty" % path)
     reader = csv.DictReader(io.StringIO(text))
     header = [clean(h).strip() for h in (reader.fieldnames or [])]
+    reader.fieldnames = header
     want = COLUMNS[kind]
     missing = [c for c in want if c not in header]
     if missing:
@@ -509,9 +557,11 @@ def import_csv(inv, kind, path):
     existing = {key_func(r): r for r in inv[kind]}
     added = updated = 0
     rejected = []
-    lineno = 1
     for row in reader:
-        lineno += 1
+        lineno = reader.line_num
+        if None in row:
+            rejected.append((lineno, "the row has more cells than the header"))
+            continue
         if all((v or "").strip() == "" for v in row.values()):
             continue  # silent-ok: a wholly blank line carries no row and is not an input item
         try:
@@ -527,6 +577,8 @@ def import_csv(inv, kind, path):
                     target[field] = value
             updated += 1
         else:
+            if kind == "interfaces" and record["enabled"] is None:
+                record["enabled"] = True
             inv[kind].append(record)
             existing[key] = record
             added += 1
@@ -576,6 +628,10 @@ def trace(inv, device, ifname):
         part = clean(iface.get("through", ""))
         if part:
             through[(dev, name)] = (dev, part)
+    # naming the partner on one of the two ports is enough, if it is clear which one is meant
+    for (dev, name), partner in list(through.items()):
+        if partner not in through and list(through.values()).count(partner) == 1:
+            through[partner] = (dev, name)
     for dev in inv["devices"]:
         if clean(dev.get("role", "")) == "patch-panel":
             panels.add(clean(dev.get("name", "")))
@@ -636,6 +692,12 @@ def utilization(inv):
             # silent-ok: a malformed address is reported by --check; this view counts the valid ones
             continue
         hosts.setdefault(vrf, set()).add(host)
+    for iface in inv["interfaces"]:
+        for text in iface.get("addresses") or []:
+            try:
+                hosts.setdefault(clean(iface.get("vrf", "")), set()).add(host_of(text))
+            except ValueError:
+                continue  # silent-ok: a malformed address is reported by --check
     rows = []
     for pref in inv["prefixes"]:
         vrf = clean(pref.get("vrf", ""))
@@ -710,6 +772,8 @@ def main(argv=None):
     for kind_arg, where in ((args.import_csv, "--import-csv"), (args.export_csv, "--export-csv")):
         if kind_arg and kind_arg[0] not in KINDS:
             parser.error("%s KIND must be one of: %s" % (where, ", ".join(KINDS)))
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")    # a terminal without some letter shows a question mark
     try:
         return run(args, parser)
     except InvError as exc:
@@ -947,6 +1011,46 @@ def selftest():
           any(d["name"] == "core1" and d["serial"] == "NEW" for d in reloaded["devices"])
           and any(d["name"] == "edge2" for d in reloaded["devices"]), repr(reloaded["devices"]))
     check("import kept a backup", os.path.exists(inv_path + ".backup"))
+
+    # a file as a spreadsheet saves it: a mark in front, letters beyond ASCII, empty cells, a cell too many
+    sheet = json.loads(json.dumps(good))
+    sheet["interfaces"][0]["enabled"] = False
+    sheet_path = put_json("sheet.json", sheet)
+    csv_if = put_text("ifs.csv", chr(0xFEFF) + ",".join(COLUMNS["interfaces"]) + "\r\n"
+                      "core1,et-0/0/0,,,,,,,,,,,\r\ncore1,\"two\nlines\",,,,,,,,,,,\r\ncore1,x,,,,,,,,,,,,too many\r\n")
+    code, out, err = run_cli("--import-csv", "interfaces", csv_if, "--into", sheet_path)
+    got = {interface_key(r): r for r in load(sheet_path)["interfaces"]}
+    check("an empty cell changes nothing, a new interface is enabled", got[("core1", "et-0/0/0")]["enabled"] is False
+          and got[("core1", "twolines")]["enabled"] is True, out + err)
+    check("a cell too many is rejected with the line of the file", "1 added, 1 updated, 1 rejected" in out and "rejected line 5" in out, out + err)
+    city = "Z" + chr(0xFC) + "rich"
+    csv_dev = put_text("cities.csv", "name,role,platform,location,status,serial\n%s,,,,,-5\nZrich,,,,,\n" % city)
+    run_cli("--import-csv", "devices", csv_dev, "--into", sheet_path)
+    check("names that differ in one letter stay two devices", {city, "Zrich"} <= {d["name"] for d in load(sheet_path)["devices"]}
+          and not has(validate(load(sheet_path)), "used twice"))
+    run_cli(sheet_path, "--export-csv", "devices", path("cities_out.csv"))
+    run_cli("--import-csv", "devices", path("cities_out.csv"), "--into", sheet_path)
+    check("an exported file is imported unchanged", [d["serial"] for d in load(sheet_path)["devices"] if d["name"] == city] == ["-5"])
+    for kind, text in (("prefixes", "vrf,prefix\nblue,192.0.2.7/24\n"), ("addresses", "vrf,address,role\nblue,192.0.2.1/24,vip\n")):
+        code, out, err = run_cli("--import-csv", kind, put_text(kind + "_same.csv", text), "--into", sheet_path)
+        check("the same %s in another form is an update" % kind, "0 added, 1 updated" in out, out + err)
+    with open(path("latin.csv"), "wb") as fh:
+        fh.write(b"name,role,platform,location,status,serial\nZ\xfcrich,,,,,\n")
+    code, out, err = run_cli("--import-csv", "devices", path("latin.csv"), "--into", sheet_path)
+    check("another encoding is named", code == 1 and "not UTF-8" in err, err)
+    code, out, err = run_cli("--check", put_json("odd.json", dict(good, devices=["core1"])))
+    check("an entry that is no record is named", code == 1 and "entry 1 of 'devices'" in err, err)
+    double = one_finding(lambda inv: inv["interfaces"][2].update(vrf="blue", addresses=["192.0.2.1/24"]))
+    check("bad: one address on two interfaces", has(double, "is also on core1:et-0/0/0"))
+    check("good: a shared address on two interfaces", not has(one_finding(lambda inv: [
+        i.update(vrf="blue", addresses=["192.0.2.254/24", "fe80::1/64"]) for i in inv["interfaces"][1:3]]), "is also on"))
+    check("bad: a prefix twice", has(one_finding(lambda inv: inv["prefixes"].append({"vrf": "blue", "prefix": "192.0.2.9/24"})), "listed twice"))
+    lone = json.loads(json.dumps(good))
+    lone["interfaces"][4]["through"] = ""
+    check("a patch panel is crossed from both sides", trace(lone, "edge1", "ge-0/0/0")[-1] == ("cable", ("core1", "et-0/0/1"))
+          and trace(lone, "core1", "et-0/0/1")[-1] == ("cable", ("edge1", "ge-0/0/0")), repr(trace(lone, "edge1", "ge-0/0/0")))
+    lone["addresses"] = []
+    check("addresses on interfaces count as used", utilization(lone)[0]["used"] == 1, repr(utilization(lone)))
 
     vlan_csv = put_text("vlans.csv", "group,id,name\ncampus,10,users\ncampus,5000,toohigh\n")
     code, out, err = run_cli("--import-csv", "vlans", vlan_csv, "--into", inv_path)

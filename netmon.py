@@ -10,7 +10,8 @@ Target forms:
   tcp:HOST:PORT             time to complete a TCP connection
   dns:NAME                  time for the system resolver to answer
   dns:NAME@SERVER[:PORT]    time for that DNS server to answer an A query
-  http://... or https://... time for a full GET; status 400 and above is a failure
+  http://... or https://... time for a GET, of a long page the first 64 KiB;
+                            status 400 and above is a failure
   HOST                      same as ping:HOST
 
 Examples:
@@ -30,6 +31,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import csv
+import http.client
 import http.server
 import io
 import os
@@ -94,7 +96,9 @@ def probe_ping(t, timeout):
     if os.name == "nt":
         cmd = ["ping", "-n", "1", "-w", str(int(timeout * 1000)), t.host]
     else:
-        cmd = ["ping", "-c", "1", "-W", str(max(1, int(round(timeout)))), t.host]
+        # the wait is in seconds on Linux and in milliseconds on macOS
+        wait = int(timeout * 1000) if sys.platform == "darwin" else max(1, int(round(timeout)))
+        cmd = ["ping", "-c", "1", "-W", str(wait), t.host]
     began = time.perf_counter()
     try:
         done = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
@@ -103,23 +107,31 @@ def probe_ping(t, timeout):
     except OSError as exc:
         return None, "ping program did not run: %s" % (exc.strerror or exc)
     took = 1000 * (time.perf_counter() - began)
-    text = done.stdout.decode("ascii", "replace")
-    if "ttl=" not in text.lower():
-        return None, "no reply"
+    return ping_answer(done.stdout.decode("ascii", "replace"), took)
+
+
+def ping_answer(text, took):
+    """Read the output of the ping program. Only an answer has a time in it;
+    a TTL is missing in the answers of IPv6 on Windows."""
     found = RE_PING_MS.search(text)
+    if not found and "ttl=" not in text.lower():
+        return None, "no reply"
     # the program prints the round trip; fall back to the measured run time
     return (float(found.group(1).replace(",", ".")) if found else took), None
 
 
 def probe_tcp(t, timeout):
     """Time the connection alone: the name is looked up before the clock
-    starts. At most the first two addresses are tried."""
+    starts. Of each address family the first address is tried."""
     try:
         infos = socket.getaddrinfo(t.host, t.port, type=socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError):
         return None, "name lookup failed"
     reason = "no address"
-    for family, kind, proto, _name, address in infos[:2]:
+    first = {}
+    for info in infos:
+        first.setdefault(info[0], info)
+    for family, kind, proto, _name, address in first.values():
         sock = socket.socket(family, kind, proto)
         sock.settimeout(timeout)
         began = time.perf_counter()
@@ -149,18 +161,22 @@ def probe_dns(t, timeout):
     try:
         labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in t.name.rstrip(".").split("."))
         query = struct.pack("!HHHHHH", ident, 0x0100, 1, 0, 0, 0) + labels + b"\x00" + struct.pack("!HH", 1, 1)
-        family = socket.AF_INET6 if ":" in t.server else socket.AF_INET
+        family, _k, _p, _n, address = socket.getaddrinfo(t.server, t.port, type=socket.SOCK_DGRAM)[0]
         with socket.socket(family, socket.SOCK_DGRAM) as sock:
             sock.settimeout(timeout)
-            sock.sendto(query, (t.server, t.port))
+            sock.connect(address)       # only packets from this server are received
+            began = time.perf_counter()
+            sock.send(query)
             while True:
-                data, _peer = sock.recvfrom(4096)
-                if len(data) >= 12 and struct.unpack("!H", data[:2])[0] == ident:
+                data = sock.recv(4096)
+                if len(data) >= 12 and struct.unpack("!H", data[:2])[0] == ident and data[2] & 0x80:
                     break  # an answer to another question is not ours
                 if time.perf_counter() - began > timeout:
                     return None, "no reply"
     except (socket.timeout, TimeoutError):
         return None, "no reply"
+    except ConnectionError:
+        return None, "refused"
     except (OSError, ValueError) as exc:
         return None, _reason(exc)
     took = 1000 * (time.perf_counter() - began)
@@ -187,9 +203,12 @@ def probe_http(t, timeout):
                     break
                 got += len(piece)
     except urllib.error.HTTPError as exc:
+        exc.close()
         return None, "HTTP %d" % exc.code
     except (socket.timeout, TimeoutError):
         return None, "no reply"
+    except http.client.HTTPException as exc:
+        return None, "not a valid HTTP reply (%s)" % exc.__class__.__name__
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return None, _reason(getattr(exc, "reason", exc))
     return 1000 * (time.perf_counter() - began), None
@@ -379,6 +398,14 @@ def selftest():
         except ValueError:
             check("target rejected " + repr(text), True)
 
+    # what the ping program prints, on several systems and in several languages
+    for text, want in (("Reply from 192.0.2.1: bytes=32 time=12ms TTL=57\r\n    Minimum = 12ms, Maximum = 12ms, Average = 12ms", 12.0),
+                       ("Reply from 2001:db8::1: time<1ms \r\n", 1.0), ("Antwort von 192.0.2.1: Bytes=32 Zeit=7ms TTL=57", 7.0),
+                       ("64 bytes from 192.0.2.1: icmp_seq=1 ttl=57 time=0.045 ms\nrtt min/avg/max/mdev = 0.045/0.045/0.045/0.000 ms", 0.045),
+                       ("Reply from 192.0.2.9: Destination host unreachable.\r\n Packets: Sent = 1, Received = 1, Lost = 0 (0% loss)", None),
+                       ("Request timed out.\r\n", None), ("1 packets transmitted, 0 received, 100% packet loss, time 0ms", None)):
+        check("ping output %r" % text[:30], ping_answer(text, 99.0)[0] == want, repr(ping_answer(text, 99.0)))
+
     # statistics: known answers
     s = Stats()
     for ms in (10.0, 20.0, 10.0):
@@ -459,6 +486,20 @@ def selftest():
         ms, why = probe_http(Target("http://127.0.0.1:%d/ok" % web_port), 2.0)
         check("http probe", ms is not None and why is None, repr((ms, why)))
         check("http probe with an error status", probe_http(Target("http://127.0.0.1:%d/fail" % web_port), 2.0) == (None, "HTTP 503"))
+        check("dns probe to a closed port", probe_dns(Target("dns:example.com@127.0.0.1:%d" % closed_port), 2.0) == (None, "refused"))
+        odd = socket.create_server(("127.0.0.1", 0))
+
+        def nonsense():
+            conn = odd.accept()[0]
+            conn.recv(4096)
+            conn.sendall(b"this is not http\r\n\r\n")
+            conn.close()
+        worker = threading.Thread(target=nonsense, daemon=True)
+        worker.start()
+        ms, why = probe_http(Target("http://127.0.0.1:%d/" % odd.getsockname()[1]), 2.0)
+        check("http probe answered with something else", ms is None and "not a valid HTTP reply" in why, repr((ms, why)))
+        worker.join(timeout=3)
+        odd.close()
         check("http probe to a closed port", probe_http(Target("http://127.0.0.1:%d/" % closed_port), 2.0)[0] is None)
         ms, why = probe_ping(Target("ping:127.0.0.1"), 2.0)
         check("ping probe to this machine", ms is not None and ms < 2000, repr((ms, why)))

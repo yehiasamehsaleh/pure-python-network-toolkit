@@ -16,7 +16,8 @@ Input:
        "platform": "frr" or "ios", "identity": "path to a private key" (optional)}
 
 Actions (choose one; --plan is the default):
-  --plan            show, per device, the commands that would run; change nothing
+  --plan            show, per device, the commands that --apply would run and
+                    change nothing, also when --apply stands beside it
   --diff            fetch the running configuration read-only and print a
                     unified diff against the NAME.cfg file
   --backup DIR      save each device's running configuration into a new folder
@@ -54,6 +55,8 @@ import io
 import json
 import os
 import re
+import secrets
+import shlex
 import subprocess
 import sys
 
@@ -67,7 +70,7 @@ class DeployError(Exception):
 
 
 def clean(text):
-    return "".join(ch if 32 < ord(ch) < 127 else "." for ch in str(text))
+    return "".join(ch if 32 <= ord(ch) < 127 else "." for ch in str(text))
 
 
 def _check_identity(value):
@@ -125,6 +128,13 @@ def load_inventory(path):
 
 
 # ---------------------------------------------------- building the commands
+# ssh joins the words of a remote command with spaces and the shell of the
+# device splits them again. A remote command is therefore one argument here, in
+# which every word with a space or a special character is quoted.
+
+def remote(*words):
+    return [" ".join(shlex.quote(w) for w in words)]
+
 
 def ssh_base(dev, timeout):
     argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % timeout]
@@ -143,43 +153,53 @@ def scp_base(dev, timeout):
 
 
 def temp_path(dev):
-    return "/tmp/netdeploy-%s.cfg" % dev["name"]
+    """A name that nobody else on the device can guess and prepare."""
+    return "/tmp/netdeploy-%s%s.cfg" % (dev["name"], dev.get("token", ""))
 
 
 def fetch_argv(dev, timeout):
     if dev["platform"] == "frr":
-        return ssh_base(dev, timeout) + ["vtysh", "-c", "show running-config"]
-    return ssh_base(dev, timeout) + ["show", "running-config"]
+        return ssh_base(dev, timeout) + remote("vtysh", "-c", "show running-config")
+    return ssh_base(dev, timeout) + remote("show", "running-config")
 
 
 def frr_copy_argv(dev, cfg_path, timeout):
-    return scp_base(dev, timeout) + [cfg_path, "%s@%s:%s" % (dev["user"], dev["host"], temp_path(dev))]
+    host = "[%s]" % dev["host"] if ":" in dev["host"] else dev["host"]
+    return scp_base(dev, timeout) + [cfg_path, "%s@%s:%s" % (dev["user"], host, temp_path(dev))]
 
 
 def frr_check_argv(dev, timeout):
-    return ssh_base(dev, timeout) + ["vtysh", "-C", "-f", temp_path(dev)]
+    return ssh_base(dev, timeout) + remote("vtysh", "-C", "-f", temp_path(dev))
 
 
 def frr_apply_argv(dev, timeout):
-    return ssh_base(dev, timeout) + ["vtysh", "-f", temp_path(dev)]
+    return ssh_base(dev, timeout) + remote("vtysh", "-f", temp_path(dev))
 
 
 def frr_cleanup_argv(dev, timeout):
-    return ssh_base(dev, timeout) + ["rm", "-f", temp_path(dev)]
+    return ssh_base(dev, timeout) + remote("rm", "-f", temp_path(dev))
 
 
 def ios_apply_argv(dev, timeout):
     return ssh_base(dev, timeout)  # the lines go through standard input
 
 
-def ios_stdin(cfg_text, save):
+def ios_save_argv(dev, timeout):
+    return ssh_base(dev, timeout) + remote("write", "memory")
+
+
+def ios_stdin(cfg_text):
     body = "configure terminal\n" + cfg_text
     if not body.endswith("\n"):
         body += "\n"
-    body += "end\n"
-    if save:
-        body += "write memory\n"
-    return body.encode("utf-8")
+    return (body + "end\nexit\n").encode("utf-8")
+
+
+def ios_errors(out):
+    """IOS reports a refused line in its output, never in the exit status."""
+    return [line.strip() for line in out.decode("utf-8", "replace").splitlines()
+            if re.match(r"\s*%\s?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Error|Bad|Cannot|Not |Access|Authorization|Command)",
+                        line, re.I)]
 
 
 def plan_steps(dev, cfg_path, timeout, apply_mode, save):
@@ -193,8 +213,9 @@ def plan_steps(dev, cfg_path, timeout, apply_mode, save):
             steps.append(("read the running configuration back", fetch_argv(dev, timeout)))
             steps.append(("remove the temporary file", frr_cleanup_argv(dev, timeout)))
         else:
-            steps.append(("send the lines on standard input inside configure terminal ... end%s"
-                          % (" then write memory" if save else ""), ios_apply_argv(dev, timeout)))
+            steps.append(("send the lines on standard input inside configure terminal ... end", ios_apply_argv(dev, timeout)))
+            if save:
+                steps.append(("save to startup only when no line was refused", ios_save_argv(dev, timeout)))
     else:
         steps.append(("read the running configuration", fetch_argv(dev, timeout)))
     return steps
@@ -223,10 +244,23 @@ def read_config(cfg_dir, name):
         return None, path
 
 
-def do_diff(dev, cfg_text, transport, timeout):
+def said(out, err):
+    return clean((err or out).decode("utf-8", "replace").strip())[:120]
+
+
+def fetch_running(dev, transport, timeout):
+    """(running configuration as bytes, None) or (None, reason). An empty answer
+    or an error message in its place is no configuration."""
     rc, out, err = transport(fetch_argv(dev, timeout), None, timeout)
-    if rc != 0:
-        return False, "could not read the running configuration: %s" % clean((err or out).decode("utf-8", "replace").strip())[:120]
+    if rc == 0 and out.strip() and not ios_errors(out[:2000]):
+        return out, None
+    return None, "could not read the running configuration: %s" % (said(out, err) or "the answer was empty")
+
+
+def do_diff(dev, cfg_text, transport, timeout):
+    out, problem = fetch_running(dev, transport, timeout)
+    if problem:
+        return False, problem
     running = out.decode("utf-8", "replace")
     diff = list(difflib.unified_diff(running.splitlines(), cfg_text.splitlines(),
                                      fromfile="%s running" % dev["name"], tofile="%s.cfg" % dev["name"], lineterm=""))
@@ -234,9 +268,9 @@ def do_diff(dev, cfg_text, transport, timeout):
 
 
 def do_backup(dev, out_dir, transport, timeout):
-    rc, out, err = transport(fetch_argv(dev, timeout), None, timeout)
-    if rc != 0:
-        return False, "could not read the running configuration: %s" % clean((err or out).decode("utf-8", "replace").strip())[:120]
+    out, problem = fetch_running(dev, transport, timeout)
+    if problem:
+        return False, problem
     path = os.path.join(out_dir, dev["name"] + ".cfg")
     try:
         with open(path, "xb") as fh:
@@ -252,18 +286,18 @@ def do_apply(dev, cfg_text, cfg_path, transport, timeout, save):
     if dev["platform"] == "frr":
         rc, out, err = transport(frr_copy_argv(dev, cfg_path, timeout), None, timeout)
         if rc != 0:
-            return False, "could not copy the file: %s" % clean((err or out).decode("utf-8", "replace").strip())[:120]
+            return False, "could not copy the file: %s" % said(out, err)
         rc, out, err = transport(frr_check_argv(dev, timeout), None, timeout)
         if rc != 0:
             transport(frr_cleanup_argv(dev, timeout), None, timeout)
-            return False, "the syntax check failed; nothing was applied: %s" % clean((err or out).decode("utf-8", "replace").strip())[:120]
+            return False, "the syntax check failed; nothing was applied: %s" % said(out, err)
         rc, out, err = transport(frr_apply_argv(dev, timeout), None, timeout)
         if rc != 0:
             transport(frr_cleanup_argv(dev, timeout), None, timeout)
-            return False, "the apply failed: %s" % clean((err or out).decode("utf-8", "replace").strip())[:120]
-        rc, out, err = transport(fetch_argv(dev, timeout), None, timeout)
+            return False, "the apply failed: %s" % said(out, err)
+        out, problem = fetch_running(dev, transport, timeout)
         transport(frr_cleanup_argv(dev, timeout), None, timeout)
-        if rc != 0:
+        if problem:
             return True, "applied, but the running configuration could not be read back"
         running = set(line.strip() for line in out.decode("utf-8", "replace").splitlines())
         missing = [line for line in cfg_text.splitlines()
@@ -273,9 +307,17 @@ def do_apply(dev, cfg_text, cfg_path, transport, timeout, save):
                 len(missing), clean(missing[0])[:80])
         return True, "applied; every file line is present in the running configuration"
     # ios
-    rc, out, err = transport(ios_apply_argv(dev, timeout), ios_stdin(cfg_text, save), timeout)
+    rc, out, err = transport(ios_apply_argv(dev, timeout), ios_stdin(cfg_text), timeout)
+    refused = ios_errors(out)
+    if refused:
+        return False, "the device refused %d line(s), the others are active%s: %s" % (
+            len(refused), ", nothing was saved" if save else "", clean(refused[0])[:120])
     if rc != 0:
-        return False, "the device rejected the configuration: %s" % clean((err or out).decode("utf-8", "replace").strip())[:120]
+        return False, "the device rejected the configuration: %s" % said(out, err)
+    if save:
+        rc, out, err = transport(ios_save_argv(dev, timeout), None, timeout)
+        if rc != 0 or ios_errors(out):
+            return False, "sent, but not saved to startup: %s" % said(out, err)
     return True, "sent%s" % (" and saved to startup" if save else "")
 
 
@@ -303,7 +345,7 @@ def select_devices(devices, only):
     if not only:
         return devices, []
     chosen, missing = [], []
-    for name in only:
+    for name in dict.fromkeys(only):
         if name in by_name:
             chosen.append(by_name[name])
         else:
@@ -320,7 +362,6 @@ def main(argv=None, transport=None):
         parser.error("give the folder of NAME.cfg files")
     if not args.inventory:
         parser.error("give --inventory FILE")
-    actions = sum(1 for x in (args.diff, args.apply) if x)
     if args.diff and args.apply:
         parser.error("choose one of --diff or --apply")
     if args.save and not args.apply:
@@ -346,24 +387,25 @@ def run(args, transport):
     if not chosen:
         raise DeployError("no device selected")
 
-    apply_mode = args.apply
+    for dev in chosen:
+        dev["token"] = "-" + secrets.token_hex(8)
+    apply_mode = args.apply and not args.plan
     if apply_mode and not args.yes:
         raise DeployError("--apply changes devices; add --yes to confirm")
     if apply_mode and not args.backup:
         raise DeployError("--apply needs a backup taken in this run; add --backup DIR")
 
     # which config files are present, and which inventory devices have none
-    need_file = args.diff or apply_mode
     texts = {}
     for dev in chosen:
         text, path = read_config(args.configdir, dev["name"])
-        texts[dev["name"]] = (text, path)
+        texts[dev["name"]] = (text, os.path.abspath(path))
 
     failures = 0
 
     # --backup first, before anything else
     backed_up = set()
-    if args.backup:
+    if args.backup and not args.plan:
         try:
             os.mkdir(args.backup)
         except FileExistsError:
@@ -379,7 +421,7 @@ def run(args, transport):
                 failures += 1
                 print("%-16s backup FAILED: %s" % (dev["name"], detail))
 
-    if args.diff:
+    if args.diff and not args.plan:
         for dev in chosen:
             text, path = texts[dev["name"]]
             if text is None:
@@ -407,16 +449,17 @@ def run(args, transport):
             print("%-16s %s: %s" % (dev["name"], "apply" if ok else "apply FAILED", detail))
             if not ok:
                 failures += 1
-    elif not args.backup:
+    elif args.plan or not args.backup:
         # --plan (the default): show, do not run
         for dev in chosen:
             text, path = texts[dev["name"]]
             print("%s (%s %s@%s:%d)" % (dev["name"], dev["platform"], dev["user"], dev["host"], dev["port"]))
-            if need_file and text is None:
+            if text is None:
+                failures += 1
                 print("    left out: no file %s" % path)
                 continue
-            for desc, argv in plan_steps(dev, path, args.timeout, apply_mode=False, save=args.save):
-                print("    %s:\n        %s" % (desc, " ".join(argv)))
+            for desc, argv in plan_steps(dev, path, args.timeout, apply_mode=True, save=args.save):
+                print("    %s:\n        %s" % (desc, shlex.join(argv)))
 
     return 1 if failures else 0
 
@@ -438,25 +481,33 @@ def selftest():
     # -- exact argument lists
     check("frr fetch argv", fetch_argv(frr, 30)
           == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "-p", "22",
-              "netadmin@192.0.2.1", "vtysh", "-c", "show running-config"])
+              "netadmin@192.0.2.1", "vtysh -c 'show running-config'"])
+    for argv, want in ((fetch_argv(frr, 30), ["vtysh", "-c", "show running-config"]), (fetch_argv(ios, 30), ["show", "running-config"]),
+                       (ios_save_argv(ios, 30), ["write", "memory"]), (frr_cleanup_argv(frr, 30), ["rm", "-f", "/tmp/netdeploy-r1.cfg"])):
+        # what the shell on the device makes of the words behind the address
+        words = shlex.split(" ".join(argv[argv.index("-p") + 3:]))
+        check("the device receives %r" % want, words == want, repr(words))
     check("ios fetch argv", fetch_argv(ios, 30)
           == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "-i", "/home/x/key", "-p", "2222",
-              "admin@192.0.2.2", "show", "running-config"])
+              "admin@192.0.2.2", "show running-config"])
     check("frr copy argv", frr_copy_argv(frr, "out/r1.cfg", 30)
           == ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "-P", "22",
               "out/r1.cfg", "netadmin@192.0.2.1:/tmp/netdeploy-r1.cfg"])
     check("frr check argv", frr_check_argv(frr, 30)
           == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "-p", "22",
-              "netadmin@192.0.2.1", "vtysh", "-C", "-f", "/tmp/netdeploy-r1.cfg"])
-    check("frr apply argv", frr_apply_argv(frr, 30)[-3:] == ["vtysh", "-f", "/tmp/netdeploy-r1.cfg"])
+              "netadmin@192.0.2.1", "vtysh -C -f /tmp/netdeploy-r1.cfg"])
+    check("an IPv6 address in scp stands in brackets", frr_copy_argv(dict(frr, host="2001:db8::1"), "a", 30)[-1]
+          == "netadmin@[2001:db8::1]:/tmp/netdeploy-r1.cfg")
+    check("frr apply argv", frr_apply_argv(frr, 30)[-1] == "vtysh -f /tmp/netdeploy-r1.cfg")
     check("ios apply argv has no remote command", ios_apply_argv(ios, 30)
           == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "-i", "/home/x/key", "-p", "2222",
               "admin@192.0.2.2"])
     check("never disables host key checking", "StrictHostKeyChecking=no" not in " ".join(fetch_argv(frr, 30)))
     check("batch mode is on", "BatchMode=yes" in fetch_argv(ios, 30))
-    check("ios stdin wraps the lines", ios_stdin("interface lo\n ip address 10.0.0.1/32\n", False)
-          == b"configure terminal\ninterface lo\n ip address 10.0.0.1/32\nend\n")
-    check("ios stdin saves when asked", ios_stdin("x\n", True).endswith(b"end\nwrite memory\n"))
+    check("ios stdin wraps the lines", ios_stdin("interface lo\n ip address 10.0.0.1/32\n")
+          == b"configure terminal\ninterface lo\n ip address 10.0.0.1/32\nend\nexit\n")
+    check("ios errors are found in the output", ios_errors(b"r2(config)#ip adress 1\r\n           ^\r\n% Invalid input detected at '^' marker.\r\n")
+          == ["% Invalid input detected at '^' marker."] and ios_errors(b"Building configuration...\n%LINK-3-UPDOWN: up\n") == [])
 
     # -- validation of hostile input
     for label, item in (("leading hyphen name", {"name": "-r", "host": "h", "user": "u", "platform": "frr"}),
@@ -513,13 +564,15 @@ def selftest():
         # -- plan: default, runs nothing
         code, out, err, fake = run_cli([cfgdir, "--inventory", inv_path])
         check("plan runs nothing", code == 0 and not fake.calls and "read the running configuration" in out
-              and "vtysh -c show running-config" in out, out + err)
+              and shlex.quote("vtysh -c 'show running-config'") in out and "apply only when the check passed" in out, out + err)
+        code, out, err, fake = run_cli([cfgdir, "--inventory", inv_path, "--plan", "--apply", "--yes", "--backup", path("b0")])
+        check("--plan beside --apply changes nothing", code == 0 and not fake.calls and not os.path.exists(path("b0")), repr(fake.calls[:1]))
 
         # -- diff with known texts
         def diff_script(argv):
-            if argv[-2:] == ["-c", "show running-config"]:
+            if argv[-1] == "vtysh -c 'show running-config'":
                 return 0, b"hostname r1\n!\ninterface lo\n ip address 10.0.0.9/32\n"
-            if argv[-2:] == ["show", "running-config"]:
+            if argv[-1] == "show running-config":
                 return 0, b"hostname r2\n!\n"
             return 0, b""
         code, out, err, fake = run_cli([cfgdir, "--inventory", inv_path, "--diff"], diff_script)
@@ -545,42 +598,55 @@ def selftest():
         seen = {"checked": False}
 
         def apply_ok(argv):
-            if argv[-4:-1] == ["vtysh", "-C", "-f"]:
+            if argv[-1].startswith("vtysh -C -f "):
                 seen["checked"] = True
                 return 0, b""
-            if argv[-3:-1] == ["vtysh", "-f"]:
+            if argv[-1].startswith("vtysh -f "):
                 check("apply happens only after a passing check", seen["checked"])
                 return 0, b""
-            if argv[-2:] == ["-c", "show running-config"]:
+            if argv[-1] == "vtysh -c 'show running-config'":
                 return 0, b"hostname r1\n!\ninterface lo\n ip address 10.0.0.1/32\n"
             return 0, b""
         code, out, err, fake = run_cli([cfgdir, "--inventory", inv_path, "--backup", path("b2"),
                                         "--apply", "--yes", "--only", "r1"], apply_ok)
         check("frr apply reports every file line present", code == 0 and "every file line is present" in out, out + err)
         copied = [c for c in fake.calls if c[0][0] == "scp"]
-        check("frr apply copies the file", len(copied) == 1 and copied[0][0][-1].endswith(":/tmp/netdeploy-r1.cfg"), repr(copied))
+        check("frr apply copies the file", len(copied) == 1 and re.search(r":/tmp/netdeploy-r1-[0-9a-f]{16}\.cfg\Z", copied[0][0][-1]), repr(copied))
 
         # -- apply, frr path: a failing syntax check stops before applying
         def check_fails(argv):
-            if argv[-4:-1] == ["vtysh", "-C", "-f"]:
+            if argv[-1].startswith("vtysh -C -f "):
                 return 1, b"line 2: unknown command"
-            if argv[-3:-1] == ["vtysh", "-f"]:
+            if argv[-1].startswith("vtysh -f "):
                 check("a failing check never reaches apply", False, "apply ran")
                 return 0, b""
-            return 0, b""
+            return 0, b"running\n"
         code, out, err, fake = run_cli([cfgdir, "--inventory", inv_path, "--backup", path("b3"),
                                         "--apply", "--yes", "--only", "r1"], check_fails)
-        applied = [c for c in fake.calls if c[0][-3:-1] == ["vtysh", "-f"]]
+        applied = [c for c in fake.calls if c[0][-1].startswith("vtysh -f ")]
         check("a failing syntax check stops the apply", code == 1 and "syntax check failed" in out and not applied, out)
 
         # -- apply, ios path: lines go through standard input
         def ios_ok(argv):
-            return 0, b""
+            return 0, b"running\n"
         code, out, err, fake = run_cli([cfgdir, "--inventory", inv_path, "--backup", path("b4"),
                                         "--apply", "--yes", "--only", "r2"], ios_ok)
         ios_calls = [c for c in fake.calls if c[0][-1] == "admin@192.0.2.2"]
         check("ios apply sends the lines on standard input", code == 0 and len(ios_calls) == 1
-              and ios_calls[0][1] == b"configure terminal\nhostname r2\n!\nend\n", repr(ios_calls))
+              and ios_calls[0][1] == b"configure terminal\nhostname r2\n!\nend\nexit\n", repr(ios_calls))
+
+        def ios_refuses(argv):
+            return 0, b"running\n" if argv[-1].startswith("show") else b"r2(config)#x\r\n% Invalid input detected at '^' marker.\r\n"
+        for name, script, want in (("b5", ios_refuses, 1), ("b6", ios_ok, 0)):
+            code, out, err, fake = run_cli([cfgdir, "--inventory", inv_path, "--backup", path(name),
+                                            "--apply", "--yes", "--save", "--only", "r2"], script)
+            saved = [c for c in fake.calls if c[0][-1] == "write memory"]
+            check("a refused line is an error and is not saved" if want else "an accepted configuration is saved",
+                  code == want and bool(saved) == (not want) and ("refused 1 line" in out) == bool(want), out)
+        for answer in (b"", b"% Invalid input detected at '^' marker.\r\n"):
+            code, out, err, fake = run_cli([cfgdir, "--inventory", inv_path, "--backup", path("b7%d" % len(answer)),
+                                            "--apply", "--yes", "--only", "r2"], lambda a: (0, answer))
+            check("no backup from an answer that is no configuration", code == 1 and "backup FAILED" in out and len(fake.calls) == 1, out)
 
         # -- a device missing from the inventory, named by --only
         code, out, err, fake = run_cli([cfgdir, "--inventory", inv_path, "--only", "r9"])

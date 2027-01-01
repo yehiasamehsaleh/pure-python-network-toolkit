@@ -7,13 +7,19 @@ capture offline.
 
 Formats decoded, each from its published layout:
   NetFlow version 5   fixed 24-byte header, 48-byte records
-  NetFlow version 9   templates, data flowsets, options templates accounted
+  NetFlow version 9   templates, data flowsets, options templates and data
   IPFIX (version 10)  template, options-template and data sets, variable-length
-                      and enterprise-specific fields
+                      and enterprise-specific fields, both directions of a
+                      two-way flow record (RFC 5103)
   sFlow version 5     flow samples and expanded flow samples that carry a raw
-                      packet header (Ethernet, optional VLAN tag, IPv4 or IPv6,
-                      TCP or UDP); the sampling rate scales packets and bytes;
-                      counter samples are accounted but not decoded
+                      packet header (Ethernet, optional VLAN tags, or plain IP;
+                      IPv4 or IPv6, TCP, UDP or SCTP ports); counter samples and
+                      samples without such a header are counted, not decoded
+
+Sampled traffic is scaled back to the real amount. The rate comes from the
+version 5 header, the sFlow sample, the flow record itself or the sampling
+options a version 9 or IPFIX exporter sends from time to time; flows received
+before the first of those options are counted as they are.
 
 What it reports every interval (default 10 seconds):
   bits per second and packets per second, protocol share, top talkers, top
@@ -92,12 +98,17 @@ DEFAULT_MAX_ITEMS = 20000  # cap on talkers, conversations, ports and sources
 DEFAULT_MAX_TEMPLATES = 4000
 
 # IANA information element ids mapped to the field this tool keeps. Delta and
-# total variants of the counters map to the same field.
-_IE = {1: "bytes", 2: "packets", 4: "proto", 5: "tos", 6: "flags", 7: "sport",
+# total variants of the counters map to fields of their own; see _rec_to_flow.
+_IE = {1: "bytes", 2: "packets", 23: "bytes_out", 24: "packets_out",
+       34: "every", 50: "every", 48: "sampler", 302: "sampler", 60: "ipv",
+       305: "taken", 306: "skipped", 309: "size", 310: "population", 4: "proto", 5: "tos", 6: "flags", 7: "sport",
        8: "src4", 10: "input", 11: "dport", 12: "dst4", 14: "output",
        15: "nexthop4", 21: "last", 22: "first", 27: "src6", 28: "dst6",
-       85: "bytes", 86: "packets", 150: "first", 151: "last", 152: "first",
+       85: "bytes_total", 86: "packets_total", 150: "first", 151: "last", 152: "first",
        153: "last"}
+
+
+REVERSE = 29305  # the enterprise number that marks the fields of the way back, RFC 5103
 
 
 class Reject(Exception):
@@ -188,11 +199,18 @@ class Decoder(object):
         self.templates_dropped = 0
         self.options_templates = 0
         self.counter_samples = 0
+        self.other_samples = 0     # flow samples without a packet header this tool reads
+        self.unknown_sets = 0      # data sets that arrived before their template
+        self.rates = {}            # (exporter, source or domain id, sampler id or None) -> packets per packet seen
 
     def _templates(self):
         return len(self.v9) + len(self.ipfix)
 
     def _store(self, cache, key, fields):
+        if not fields:      # an IPFIX template without fields withdraws the earlier one; id 2 or 3 withdraws all
+            for old in [k for k in cache if k == key or key[2] in (2, 3) and k[:2] == key[:2]]:
+                del cache[old]
+            return
         if key in cache:
             cache[key] = fields
             return
@@ -271,14 +289,17 @@ class Decoder(object):
                 self._v9_templates(body, exporter, source_id)
                 saw_template = True
             elif set_id == 1:
+                self._v9_options(body, exporter, source_id)
                 self.options_templates += 1
                 saw_template = True
             elif set_id >= 256:
                 tmpl = self.v9.get((exporter, source_id, set_id))
                 if tmpl is None:
                     saw_unknown = True
+                    self.unknown_sets += 1
                 else:
-                    flows += self._records(body, tmpl)
+                    flows += self._records(body, tmpl, (exporter, source_id))
+                    saw_template = True
             # set ids 2..255 are reserved and ignored
         if flows or saw_template:
             return flows
@@ -297,10 +318,26 @@ class Decoder(object):
                 fields.append((_IE.get(ftype), flen))
             self._store(self.v9, (exporter, source_id, tid), fields)
 
+    def _v9_options(self, body, exporter, source_id):
+        while body.remaining() >= 6:
+            tid, about, options = body.u16(), body.u16(), body.u16()
+            if tid < 256:
+                return              # padding
+            fields = [("options", 0)]
+            for i in range((about + options) // 4):
+                ftype, flen = body.u16(), body.u16()
+                # the first fields say what the options are about, in a numbering of their own
+                fields.append((_IE.get(ftype) if i >= about // 4 else None, flen))
+            self._store(self.v9, (exporter, source_id, tid), fields)
+
     # -- IPFIX (version 10)
     def _ipfix(self, data, exporter):
         rd = _Reader(data)
-        rd.skip(2 + 2 + 4 + 4)          # version, length, export time, sequence
+        rd.skip(2)                      # version
+        length = rd.u16()
+        if length > len(data):
+            raise Reject("bad length")
+        rd.skip(4 + 4)                  # export time, sequence
         domain_id = rd.u32()
         flows = []
         saw_template = False
@@ -320,14 +357,17 @@ class Decoder(object):
                 self._ipfix_templates(body, exporter, domain_id)
                 saw_template = True
             elif set_id == 3:
+                self._ipfix_templates(body, exporter, domain_id, options=True)
                 self.options_templates += 1
                 saw_template = True
             elif set_id >= 256:
                 tmpl = self.ipfix.get((exporter, domain_id, set_id))
                 if tmpl is None:
                     saw_unknown = True
+                    self.unknown_sets += 1
                 else:
-                    flows += self._records(body, tmpl)
+                    flows += self._records(body, tmpl, (exporter, domain_id))
+                    saw_template = True
             # set ids 0, 1, 4..255 are reserved and ignored
         if flows or saw_template:
             return flows
@@ -335,23 +375,26 @@ class Decoder(object):
             raise Reject("data set without a known template")
         return flows
 
-    def _ipfix_templates(self, body, exporter, domain_id):
+    def _ipfix_templates(self, body, exporter, domain_id, options=False):
         while body.remaining() >= 4:
             tid = body.u16()
             field_count = body.u16()
             fields = []
+            if options and field_count:
+                body.skip(2)                # how many of the fields say what the options are about
+                fields.append(("options", 0))
             for _ in range(field_count):
                 ie = body.u16()
                 flen = body.u16()
                 if ie & 0x8000:
-                    body.skip(4)            # enterprise number; field is skipped
-                    fields.append((None, flen))
+                    name = _IE.get(ie & 0x7FFF) if body.u32() == REVERSE else None
+                    fields.append((name and "back_" + name, flen))
                 else:
                     fields.append((_IE.get(ie), flen))
             self._store(self.ipfix, (exporter, domain_id, tid), fields)
 
     # -- one data set, against its template; shared by v9 and IPFIX
-    def _records(self, body, tmpl):
+    def _records(self, body, tmpl, origin):
         minlen = sum(1 if length == 0xFFFF else length for _f, length in tmpl)
         if minlen <= 0:
             return []
@@ -369,11 +412,40 @@ class Decoder(object):
                     rec[field] = val
             if body.o == before:
                 break                       # an all-empty template cannot advance
-            flows.append(self._rec_to_flow(rec))
+            rate = self._rate(rec)
+            if "options" in rec:
+                if rate and len(self.rates) < self.max_templates:
+                    self.rates[origin + (self._number(rec, "sampler"),)] = rate
+                continue
+            rate = rate or self.rates.get(origin + (self._number(rec, "sampler"),), 1)
+            flows.append(self._rec_to_flow(rec, rate))
+            back = {k[5:]: v for k, v in rec.items() if k.startswith("back_")}
+            if "bytes" in back or "packets" in back:
+                turned = {"src4": "dst4", "dst4": "src4", "src6": "dst6", "dst6": "src6", "sport": "dport",
+                          "dport": "sport", "input": "output", "output": "input"}
+                way = {turned.get(k, k): v for k, v in rec.items()
+                       if k in turned or k in ("proto", "ipv", "first", "last")}
+                flows.append(self._rec_to_flow(dict(way, **back), rate))
         return flows
 
     @staticmethod
-    def _rec_to_flow(rec):
+    def _number(rec, key):
+        return int.from_bytes(rec[key], "big") if key in rec else None
+
+    def _rate(self, rec):
+        """How many packets one counted packet stands for, if the record says so."""
+        every, taken, skipped, size, population = (
+            self._number(rec, k) for k in ("every", "taken", "skipped", "size", "population"))
+        if every:
+            return every
+        if taken and skipped is not None:
+            return (taken + skipped) / taken
+        if size and population:
+            return population / size
+        return None
+
+    @staticmethod
+    def _rec_to_flow(rec, rate=1):
         def as_int(key):
             v = rec.get(key)
             return int.from_bytes(v, "big") if v is not None else None
@@ -382,11 +454,14 @@ class Decoder(object):
             v = rec.get(key)
             return _ip(v) if v is not None else None
 
-        pkts = as_int("packets")
-        byts = as_int("bytes")
-        return _flow(as_ip("src4") or as_ip("src6"), as_ip("dst4") or as_ip("dst6"),
-                     as_int("sport"), as_int("dport"), as_int("proto"),
-                     pkts if pkts is not None else 0, byts if byts is not None else 0,
+        def count(key):     # the increase since the last record, else the sum, else the count at the way out
+            return round(rate * next((v for v in map(as_int, (key, key + "_total", key + "_out")) if v is not None), 0))
+
+        # a template for both families leaves the addresses of the other one at zero
+        six = as_int("ipv") == 6 or "src4" not in rec or "src6" in rec and not any(rec["src4"]) and any(rec["src6"])
+        src, dst = (as_ip("src6"), as_ip("dst6")) if six else (as_ip("src4"), as_ip("dst4"))
+        return _flow(src or as_ip("src4") or as_ip("src6"), dst or as_ip("dst4") or as_ip("dst6"),
+                     as_int("sport"), as_int("dport"), as_int("proto"), count("packets"), count("bytes"),
                      as_int("flags"), as_int("input"), as_int("output"),
                      as_int("first"), as_int("last"))
 
@@ -413,7 +488,7 @@ class Decoder(object):
                 raise Reject("bad length")
             sub = _Reader(data, start, start + slen)
             rd.skip(slen)
-            fmt = stype & 0xFFF
+            fmt = stype        # the upper 20 bits name a vendor, zero for the standard formats
             if fmt == 1:
                 flows += self._sflow_sample(sub, expanded=False)
             elif fmt == 3:
@@ -453,11 +528,13 @@ class Decoder(object):
                 raise Reject("bad length")
             rsub = _Reader(sub.b, start, start + rlen)
             sub.skip(rlen)
-            if (rtype & 0xFFF) == 1:
+            if rtype == 1:
                 f = self._sflow_raw(rsub, rate, inp, outp)
                 if f is not None:
                     flows.append(f)
             done += 1
+        if not flows:
+            self.other_samples += 1
         return flows
 
     def _sflow_raw(self, rsub, rate, inp, outp):
@@ -468,9 +545,13 @@ class Decoder(object):
         if header_len > rsub.remaining():
             raise Reject("bad length")
         header = rsub.raw(header_len)
-        if protocol != 1:               # only Ethernet frames are decoded
-            return None
-        return self._ethernet(header, rate, frame_len, inp, outp)
+        if protocol == 1:
+            return self._ethernet(header, rate, frame_len, inp, outp)
+        if protocol == 11:
+            return self._ipv4(header, 0, rate, frame_len, inp, outp)
+        if protocol == 12:
+            return self._ipv6(header, 0, rate, frame_len, inp, outp)
+        return None
 
     def _ethernet(self, hdr, rate, frame_len, inp, outp):
         if len(hdr) < 14:
@@ -479,7 +560,7 @@ class Decoder(object):
         eth = int.from_bytes(hdr[off:off + 2], "big")
         off += 2
         hops = 0
-        while eth in (0x8100, 0x88A8) and len(hdr) - off >= 4 and hops < 4:
+        while eth in (0x8100, 0x88A8, 0x9100) and len(hdr) - off >= 4 and hops < 4:
             eth = int.from_bytes(hdr[off + 2:off + 4], "big")
             off += 4
             hops += 1
@@ -498,6 +579,8 @@ class Decoder(object):
         proto = hdr[off + 9]
         src = _ip(hdr[off + 12:off + 16])
         dst = _ip(hdr[off + 16:off + 20])
+        if int.from_bytes(hdr[off + 6:off + 8], "big") & 0x1FFF:
+            return _flow(src, dst, None, None, proto, rate, rate * frame_len, None, inp, outp)  # a later fragment has no ports
         return self._with_ports(hdr, off + ihl, src, dst, proto, rate, frame_len, inp, outp)
 
     def _ipv6(self, hdr, off, rate, frame_len, inp, outp):
@@ -506,12 +589,17 @@ class Decoder(object):
         nxt = hdr[off + 6]
         src = _ip(hdr[off + 8:off + 24])
         dst = _ip(hdr[off + 24:off + 40])
-        return self._with_ports(hdr, off + 40, src, dst, nxt, rate, frame_len, inp, outp)
+        l4 = off + 40
+        while nxt in (0, 43, 44, 51, 60, 135) and len(hdr) - l4 >= 8:    # the headers before the transport
+            if nxt == 44 and int.from_bytes(hdr[l4 + 2:l4 + 4], "big") >> 3:
+                return _flow(src, dst, None, None, hdr[l4], rate, rate * frame_len, None, inp, outp)
+            nxt, l4 = hdr[l4], l4 + (8 if nxt == 44 else 4 * (hdr[l4 + 1] + 2) if nxt == 51 else 8 * (hdr[l4 + 1] + 1))
+        return self._with_ports(hdr, l4, src, dst, nxt, rate, frame_len, inp, outp)
 
     @staticmethod
     def _with_ports(hdr, l4, src, dst, proto, rate, frame_len, inp, outp):
         sport = dport = flags = None
-        if proto in (6, 17) and len(hdr) - l4 >= 4:
+        if proto in (6, 17, 132) and len(hdr) - l4 >= 4:
             sport = int.from_bytes(hdr[l4:l4 + 2], "big")
             dport = int.from_bytes(hdr[l4 + 2:l4 + 4], "big")
             if proto == 6 and len(hdr) - l4 >= 14:
@@ -538,7 +626,8 @@ def safe_decode(decoder, data, exporter):
 def classify_window(pps, tcp, udp, icmp, syn, top, threshold):
     """Name what an interval at or above the threshold looks like. top is
     ((protocol, port, reflected), packets) for the busiest port, or None.
-    Returns (severity, kind), or (None, None) below the threshold."""
+    All amounts are packets per second. Returns (severity, kind), or
+    (None, None) below the threshold."""
     if pps < threshold:
         return None, None
     lead = top and top[1] * 2 > pps
@@ -598,6 +687,13 @@ class Aggregator(object):
         self.cur["datagrams"] += 1
         return done
 
+    def close(self, clock):
+        """Without a new datagram: return the interval that has ended by now."""
+        if self.cur is None or int(clock // self.interval) <= self.index:
+            return []
+        self.index = None
+        return self.finish()
+
     def add(self, f):
         b = self.cur
         pkts = f["packets"] or 0
@@ -636,7 +732,7 @@ class Aggregator(object):
         key = (pname, port, reflected)
         b["salient"][key] = b["salient"].get(key, 0) + pkts
         dp = f["dport"]
-        if dp is not None:
+        if dp is not None and p not in (1, 58):     # there it holds the ICMP type and code
             pk = (pname, dp)
             if pk in b["ports"] or len(b["ports"]) < self.max_items:
                 b["ports"][pk] = b["ports"].get(pk, 0) + pkts
@@ -680,11 +776,11 @@ class Aggregator(object):
                  sorted(b["convo"].items(), key=lambda kv: (-kv[1][1], kv[0]))[:10]]
         if b["salient"]:
             key, pk = max(b["salient"].items(), key=lambda kv: (kv[1], kv[0]))
-            top = (key, pk)
+            top = (key, pk / seconds)
         else:
             top = None
-        severity, kind = classify_window(pps, b["tcp"], b["udp"], b["icmp"],
-                                         b["syn"], top, self.flood_pps)
+        severity, kind = classify_window(pps, b["tcp"] / seconds, b["udp"] / seconds, b["icmp"] / seconds,
+                                         b["syn"] / seconds, top, self.flood_pps)
         return {"type": "interval", "start": round(b["start"], 3),
                 "seconds": seconds, "datagrams": b["datagrams"], "flows": b["flows"],
                 "packets": packets, "bytes": b["bytes"], "pps": round(pps, 1),
@@ -780,6 +876,9 @@ def summary_object(stats, decoder, agg):
             "packets": stats.packets, "bytes": stats.byts,
             "intervals": stats.intervals,
             "counter_samples": decoder.counter_samples,
+            "other_samples": decoder.other_samples,
+            "unknown_sets": decoder.unknown_sets,
+            "sampling_rates": len(decoder.rates),
             "options_templates": decoder.options_templates,
             "templates_learned": decoder.templates_learned,
             "templates_dropped": decoder.templates_dropped,
@@ -801,6 +900,9 @@ def print_summary(out, as_json, stats, decoder, agg):
     print("  counter samples: %d, options templates: %d, templates learned: %d (dropped %d)"
           % (obj["counter_samples"], obj["options_templates"], obj["templates_learned"],
              obj["templates_dropped"]), file=out)
+    if obj["other_samples"] or obj["unknown_sets"]:
+        print("  not decoded: %d flow sample(s) without a readable packet header, %d data set(s) ahead of their template"
+              % (obj["other_samples"], obj["unknown_sets"]), file=out)
     cap = obj["capped"]
     if any(cap.values()):
         print("  dropped at caps: talkers %d, conversations %d, ports %d, sources %d"
@@ -905,15 +1007,19 @@ def run_listen(socks, decoder, agg, stats, emit, writer, count, duration,
             if stop is not None and stop.is_set():
                 break
             ready, _w, _e = select.select(socks, [], [], 0.2)
-            now = time.time()
+            for done in agg.close(time.time()):
+                stats.intervals += 1
+                emit(done)
             for s in ready:
-                while True:
+                # a bounded turn per socket: a busy one must not keep the others or --duration waiting
+                for _ in range(1000):
                     try:
                         data, addr = s.recvfrom(MAX_DGRAM)
                     except BlockingIOError:
                         break  # silent-ok: no datagram is queued on this socket; drain is done
                     except OSError:
                         break  # silent-ok: the socket was closed during shutdown
+                    now = time.time()
                     exporter = clean(addr[0].split("%")[0])
                     local = s.getsockname()[1]
                     if saver is not None:
@@ -1283,6 +1389,59 @@ def selftest():
     check("dns amplification named", classify_window(120000, 0, 120000, 0, 0, (("udp", 53, True), 120000), 50000) == ("HIGH", "DNS amplification"))
     check("syn flood named", classify_window(300000, 300000, 0, 0, 300000, (("tcp", 80, False), 10), 50000) == ("CRITICAL", "SYN flood"))
     check("icmp flood named", classify_window(60000, 0, 0, 60000, 0, None, 50000) == ("MEDIUM", "ICMP flood"))
+
+    # the share of a protocol does not depend on the length of the interval
+    for seconds in (1, 10, 60):
+        ag = Aggregator(seconds, 100, 100)
+        ag.tick(0)
+        ag.add(_flow("192.0.2.1", "203.0.113.1", 1, 443, 6, 170 * seconds, 1, 0x10))
+        ag.add(_flow("192.0.2.1", "203.0.113.1", 1, 9999, 17, 30 * seconds, 1))
+        ag.add(_flow("192.0.2.1", "203.0.113.1", 0, 2048, 1, seconds, 1))
+        got = ag.close(seconds + 0.5)[0]
+        check("85 percent tcp is no udp flood, %d s" % seconds, got["flood"] == {"severity": "HIGH", "kind": "TCP flood (port 443)"}, repr(got["flood"]))
+        check("an icmp type is no port", [p[0] for p in got["top_ports"]] == ["tcp", "udp"], repr(got["top_ports"]))
+        check("a closed interval is given once", ag.close(seconds * 9) == [] and ag.finish() == [])
+
+    # ---- sampling announced in options, per exporter and sampler --------
+    def amounts(decoder, datagram, exporter="192.0.2.254"):
+        return [(f["packets"], f["bytes"]) for f in decoder.decode(datagram, exporter)]
+    do = Decoder()
+    do.decode(dg_v9_tmpl, "192.0.2.254")
+    do.decode(dg_v9_tmpl, "192.0.2.253")
+    opts = struct.pack("!HHHHHHHH", 1, 20, 257, 4, 4, 1, 4, 34) + struct.pack("!HH", 4, 0)
+    check("v9 options template and data are accepted", do.decode(nf9(7, [opts]), "192.0.2.254") == []
+          and do.decode(nf9(7, [nf9_data(257, [struct.pack("!II", 0, 100)])]), "192.0.2.254") == [] and do.options_templates == 1)
+    check("v9 flows are scaled by the announced rate", amounts(do, dg_v9_data) == [(2000, 200000), (700, 70000)], repr(amounts(do, dg_v9_data)))
+    check("another exporter keeps its own rate", amounts(do, dg_v9_data, "192.0.2.253") == [(20, 2000), (7, 700)])
+    dp = Decoder()
+    dp.decode(ipfix(1, [ipfix_opts(300, [(302, 2)], [(305, 4), (306, 4)]),
+                        ipfix_data(300, struct.pack("!HII", 5, 2, 126) + struct.pack("!HII", 6, 1, 9)),
+                        ipfix_tmpl(301, [(302, 2, None), (2, 4, None), (1, 4, None), (2, 4, REVERSE), (1, 4, REVERSE), (8, 4, None), (12, 4, None)])]), "x")
+    pay = b"".join(struct.pack("!HIIII4s4s", i, 3, 300, 1, 50, ip4("192.0.2.1"), ip4("192.0.2.2")) for i in (5, 6, 0))
+    two = dp.decode(ipfix(1, [ipfix_data(301, pay)]), "x")
+    check("ipfix flows are scaled by their sampler, both ways", [(f["src"][-1], f["packets"], f["bytes"]) for f in two] == [
+        ("1", 192, 19200), ("2", 64, 3200), ("1", 30, 3000), ("2", 10, 500), ("1", 3, 300), ("2", 1, 50)], repr(two))
+    dp.decode(ipfix(1, [struct.pack("!HHHH", 2, 8, 301, 0)]), "x")
+    check("a withdrawn template is forgotten", safe_decode(dp, ipfix(1, [ipfix_data(301, pay)]), "x")[1] == "data set without a known template"
+          and dp.unknown_sets == 1)
+    both = Decoder()
+    both.decode(ipfix(1, [ipfix_tmpl(256, [(8, 4, None), (12, 4, None), (27, 16, None), (28, 16, None), (86, 4, None), (24, 4, None), (2, 4, None), (23, 4, None)])]), "x")
+    got = both.decode(ipfix(1, [ipfix_data(256, bytes(8) + ip6("2001:db8::1") + ip6("2001:db8::2") + struct.pack("!IIII", 9, 8, 7, 6))]), "x")[0]
+    check("a template for both families, and the counter that is used", (got["src"], got["dst"], got["packets"], got["bytes"])
+          == ("2001:db8::1", "2001:db8::2", 7, 6), repr(got))
+    # ---- sflow: vendor formats, plain ip, fragments, extension headers ---
+    dx = Decoder()
+    vendor = struct.pack("!II", (9 << 12) | 1, 4) + bytes(4)
+    check("a vendor sample is not read as a standard one", dx.decode(sflow([vendor]), "x") == []
+          and dx.decode(sflow([sflow_flow([vendor], 10)]), "x") == [] and dx.other_samples == 1)
+    frag = bytearray(ipv4("192.0.2.5", "203.0.113.4", 17, udp(5555, 80)))
+    frag[7] = 9
+    hop = ipv6("2001:db8::1", "2001:db8::2", 0, bytes([44, 0]) + bytes(6) + bytes([17, 0, 0, 1, 0, 0, 0, 1]) + udp(53, 99))
+    got = dx.decode(sflow([sflow_flow([sflow_raw(eth(0x0800, bytes(frag)))], 10), sflow_flow([sflow_raw(eth(0x86DD, hop))], 10)]), "x")
+    check("fragments and ipv6 extension headers", [(f["proto"], f["sport"], f["dport"]) for f in got] == [(17, None, None), (17, 53, 99)], repr(got))
+    plain = ipv4("192.0.2.5", "203.0.113.4", 17, udp(5555, 80))
+    got = dx.decode(sflow([sflow_flow([struct.pack("!IIIIII", 1, 16 + len(plain), 11, len(plain), 0, len(plain)) + plain], 10)]), "x")
+    check("a sample that starts with the ip header", [(f["src"], f["dport"], f["bytes"]) for f in got] == [("192.0.2.5", 80, 280)], repr(got))
 
     # ---- robustness: every truncation and random datagrams --------------
     samples = [dg_v5, dg_v9_tmpl, dg_v9_data, dg_ipfix_tmpl, dg_ipfix_opts,

@@ -87,9 +87,9 @@ All tools pass their selftests on Windows 11 (Python 3.11) and on Ubuntu 22.04
 | Tested against a real counterpart | Only against simulated or constructed input |
 |---|---|
 | `sniffer.py`: live captures; its pcapng output was read back by tshark; OSPF packets from a BIRD lab | `netdeploy.py`: has never contacted a device |
-| `netigp.py`: became a full neighbour of BIRD 2.0.8 and received a later change | `netbgp.py`: the BMP, EVPN and link-state paths |
-| `netbgp.py`: a BGP session with BIRD 2.0.8, announcements and withdrawals | `netflow.py`: no real exporter has sent to it |
-| `netlab.py`: a four-router lab converged, rerouted after a link failure, and was removed | `netplan.py`: no generated configuration has been loaded on a router |
+| `netigp.py`: became a full neighbour of the designated router among three BIRD 2.0.8 routers, also in a stub area, and received later changes | `netbgp.py`: the BMP, EVPN and link-state paths |
+| `netbgp.py`: BGP sessions with BIRD 2.0.8 in both directions, announcements and withdrawals; 300 random updates decoded as tshark does | `netflow.py`: no real exporter has sent to it; 240 random datagrams decoded as tshark does |
+| `netlab.py`: a four-router OSPF lab and a three-router BGP lab converged, rerouted after a link failure, and were removed | `netplan.py`: no generated configuration has been loaded on a router |
 | `nethost.py`, `netmon.py`: the machine and network they ran on | `nettopo.py`, `netaudit.py`: router output and configurations written for the tests, in the documented layouts |
 | | `netscan.py`: has only scanned the machine it ran on |
 | | `sniffer.py --remote`: tested with a stand-in program, not a remote host |

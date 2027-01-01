@@ -16,7 +16,7 @@ folder of them) and checks the set as a whole:
   references     a route-map, prefix-list, access-list, community-list,
                  as-path list or peer-group that is used but never defined,
                  or defined but never used
-  access         a virtual terminal line that needs no login
+  access         a virtual terminal line with "no login": nobody asks for a password
 
 It judges configuration only: it does not compute routes or forwarding, and
 a neighbour whose address belongs to no device in the set is reported as
@@ -59,7 +59,7 @@ def parse_config(text, fallback):
     """One device. Lines that are not interpreted are counted, never guessed at."""
     dev = {"name": clean(fallback), "interfaces": {}, "ospf": None, "bgp": None,
            "defined": {}, "refs": [], "vty": [], "lines": 0, "ignored": 0,
-           "static": [], "acls": {}}
+           "static": [], "acls": {}, "aaa": False, "words": [], "redistributed": []}
     ctx, cur = None, None
 
     def define(kind, name, lineno):
@@ -67,6 +67,12 @@ def parse_config(text, fallback):
 
     def ref(kind, name, lineno, where):
         dev["refs"].append((kind, clean(name), lineno, where))
+
+    def map_refs(words, lineno, where):
+        """A route map may stand in many commands of a routing process or interface."""
+        for at, word in enumerate(words[:-1]):
+            if word == "route-map" and words[at - 1] != "no":
+                ref("route-map", words[at + 1], lineno, where)
 
     for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
@@ -76,6 +82,7 @@ def parse_config(text, fallback):
             continue
         dev["lines"] += 1
         words = line.split()
+        dev["words"].append((lineno, words))
         top = not raw.startswith((" ", "\t"))
         if top:
             ctx, cur = None, None
@@ -87,6 +94,8 @@ def parse_config(text, fallback):
                 cur["line"] = lineno
                 if "vrf" in words[2:-1]:
                     cur["vrf"] = clean(words[words.index("vrf") + 1])
+            elif words[:2] == ["aaa", "new-model"]:
+                dev["aaa"] = True
             elif words[:2] == ["router", "ospf"]:
                 ctx = "ospf"
                 dev["ospf"] = dev["ospf"] or {"router_id": None, "networks": [], "passive": set(),
@@ -99,7 +108,10 @@ def parse_config(text, fallback):
                 define("route-map", words[1], lineno)
             elif words[:2] == ["ip", "route"] and len(words) > 3:
                 try:
-                    dev["static"].append(static_route(words, lineno))
+                    if words[2] == "vrf" and len(words) > 5:
+                        dev["static"].append(dict(static_route(words[:2] + words[4:], lineno), vrf=clean(words[3])))
+                    else:
+                        dev["static"].append(static_route(words, lineno))
                 except (ValueError, IndexError):
                     raise AuditError("%s line %d: cannot read %r" % (dev["name"], lineno, clean(line)))
             elif words[:2] in (["ip", "prefix-list"], ["ipv6", "prefix-list"]) and len(words) > 2:
@@ -114,9 +126,15 @@ def parse_config(text, fallback):
                 define("access-list", words[1], lineno)
                 kind = "extended" if numbered_acl_extended(words[1]) else "standard"
                 entries = dev["acls"].setdefault(clean(words[1]), [])
-                if len(words) > 2 and words[2] in ("permit", "deny"):
-                    entries.append(acl_entry(words[2:], kind, lineno, len(entries) + 1, line))
-                elif len(words) > 2 and words[2] != "remark":
+                rest = words[2:]
+                seq = None
+                if rest[:1] == ["seq"] and len(rest) > 2 and rest[1].isdigit():  # FRR
+                    seq, rest = int(rest[1]), rest[2:]
+                if kind == "standard" and len(rest) > 1 and rest[1] in ("ip", "tcp", "udp", "icmp"):
+                    kind = "extended"  # FRR names its lists and has no number range
+                if rest and rest[0] in ("permit", "deny"):
+                    add_entry(entries, acl_entry(rest, kind, lineno, len(entries) + 1, line), seq)
+                elif rest and rest[0] != "remark":
                     dev["ignored"] += 1
             elif words[:2] in (["ip", "community-list"], ["bgp", "community-list"]) and len(words) > 2:
                 name = words[3] if words[2] in ("standard", "expanded") and len(words) > 3 else words[2]
@@ -132,7 +150,10 @@ def parse_config(text, fallback):
             continue
         if ctx == "interface":
             try:
-                if words[:2] == ["ip", "address"] and len(words) >= 3:
+                map_refs(words, lineno, "interface %s" % cur["name"])
+                if words[:3] in (["ip", "address", "dhcp"], ["ip", "address", "negotiated"], ["ip", "address", "pool"]):
+                    pass  # the address is not in the configuration
+                elif words[:2] == ["ip", "address"] and len(words) >= 3:
                     spec = words[2] if "/" in words[2] else "%s/%s" % (words[2], words[3])
                     cur["addresses"].append(ipaddress.ip_interface(spec))
                 elif words[:2] == ["ipv6", "address"] and len(words) >= 3 and "/" in words[2]:
@@ -149,6 +170,8 @@ def parse_config(text, fallback):
                     cur["area"] = area_text(words[words.index("area") + 1])
                 elif words[:3] == ["ip", "ospf", "hello-interval"]:
                     cur["hello"] = int(words[3])
+                elif words[:4] == ["ip", "ospf", "dead-interval", "minimal"]:
+                    cur["dead"], cur["hello"] = 1, 0  # several hellos a second; the count need not agree
                 elif words[:3] == ["ip", "ospf", "dead-interval"]:
                     cur["dead"] = int(words[3])
                 elif words[:3] == ["ip", "ospf", "network"]:
@@ -169,6 +192,15 @@ def parse_config(text, fallback):
                 raise AuditError("%s line %d: cannot read %r" % (dev["name"], lineno, clean(line)))
         elif ctx == "ospf":
             o = dev["ospf"]
+            map_refs(words, lineno, "router ospf")
+            if words[0] in ("redistribute", "default-information") and len(words) > 1:
+                dev["redistributed"].append("default route" if words[0] == "default-information" else clean(words[1]))
+                continue
+            if words[0] == "distribute-list" and len(words) > 2:
+                at = 2 if words[1] in ("prefix", "route-map") else 1
+                if words[1] != "route-map":  # that one is recorded above
+                    ref("prefix-list" if at == 2 else "access-list", words[at], lineno, "router ospf")
+                continue
             try:
                 if words[-2:-1] == ["router-id"]:
                     o["router_id"] = str(ipaddress.ip_address(words[-1]))
@@ -190,6 +222,8 @@ def parse_config(text, fallback):
                 raise AuditError("%s line %d: cannot read %r" % (dev["name"], lineno, clean(line)))
         elif ctx == "bgp":
             b = dev["bgp"]
+            if words[0] != "neighbor":
+                map_refs(words, lineno, "router bgp")
             if words[:2] == ["bgp", "router-id"] and len(words) > 2:
                 b["router_id"] = clean(words[2])
             elif words[0] == "neighbor" and len(words) > 2:
@@ -200,8 +234,10 @@ def parse_config(text, fallback):
                 except ValueError:
                     table = b["groups"]
                 entry = table.setdefault(peer, {"remote_as": None, "group": None, "line": lineno})
-                if what == "remote-as" and len(words) > 3 and words[3].isdigit():
-                    entry["remote_as"] = int(words[3])
+                if what == "remote-as" and len(words) > 3:
+                    entry["remote_as"] = as_number(words[3])
+                elif what == "default-originate":
+                    map_refs(words, lineno, "neighbor %s" % peer)
                 elif what == "peer-group" and len(words) == 3:
                     define("peer-group", peer, lineno)
                 elif what == "peer-group" and len(words) > 3:
@@ -216,20 +252,30 @@ def parse_config(text, fallback):
             elif words[0] not in ("address-family", "exit-address-family", "no", "network", "redistribute", "bgp", "timers"):
                 dev["ignored"] += 1
         elif ctx == "acl":
+            seq = None
+            if words[0].isdigit() and len(words) > 1:  # "10 permit ip any any"
+                seq, words = int(words[0]), words[1:]
             if words[0] in ("permit", "deny"):
-                cur["entries"].append(acl_entry(words, cur["kind"], lineno, len(cur["entries"]) + 1, line))
+                add_entry(cur["entries"], acl_entry(words, cur["kind"], lineno, len(cur["entries"]) + 1, line), seq)
             elif words[0] != "remark":
                 dev["ignored"] += 1
         elif ctx == "route-map":
             name = "route-map"
-            if words[:4] == ["match", "ip", "address", "prefix-list"] and len(words) > 4:
-                ref("prefix-list", words[4], lineno, name)
-            elif words[:3] == ["match", "ip", "address"] and len(words) > 3:
-                ref("access-list", words[3], lineno, name)
-            elif words[:2] == ["match", "community"] and len(words) > 2:
-                ref("community-list", words[2], lineno, name)
-            elif words[:2] == ["match", "as-path"] and len(words) > 2:
-                ref("as-path list", words[2], lineno, name)
+            if words[0] == "match" and words[1:2] in (["ip"], ["ipv6"]) and "prefix-list" in words[3:]:
+                for item in words[words.index("prefix-list") + 1:]:
+                    ref("prefix-list", item, lineno, name)
+            elif words[:3] == ["match", "ip", "address"] and words[3:4] not in (["prefix-len"],):
+                for item in words[3:]:
+                    ref("access-list", item, lineno, name)
+            elif words[:2] == ["match", "community"]:
+                for item in words[2:]:
+                    if item not in ("exact-match", "any"):
+                        ref("community-list", item, lineno, name)
+            elif words[:2] == ["match", "as-path"]:
+                for item in words[2:]:
+                    ref("as-path list", item, lineno, name)
+            elif words[0] == "call" and len(words) > 1:
+                ref("route-map", words[1], lineno, name)
             elif words[0] not in ("set", "match", "description", "on-match", "call"):
                 dev["ignored"] += 1
         elif ctx == "vty":
@@ -242,6 +288,30 @@ def parse_config(text, fallback):
         else:
             dev["ignored"] += 1
     return dev
+
+
+def add_entry(entries, entry, seq):
+    """Lists with sequence numbers are kept in the order of the numbers; a line
+    without one goes behind the last, ten higher."""
+    entry["number"] = seq if seq is not None else (max([e["number"] for e in entries] or [0]) + 10)
+    if seq is not None:
+        entry["seq"] = seq
+        entries[:] = [e for e in entries if e["number"] != seq]
+    entries.append(entry)
+    entries.sort(key=lambda e: e["number"])
+
+
+def as_number(text):
+    """65000, 1.10 (four-byte form) or the words internal and external."""
+    if re.match(r"^\d+\.\d+$", text):
+        high, low = text.split(".")
+        return int(high) * 65536 + int(low)
+    return int(text) if text.isdigit() else text if text in ("internal", "external") else None
+
+
+def as_fits(wanted, own, far):
+    """Does a configured remote AS accept the AS of the far end?"""
+    return own == far if wanted == "internal" else own != far if wanted == "external" else wanted == far
 
 
 def area_text(value):
@@ -267,21 +337,31 @@ def is_ipv4(text):
 
 
 def static_route(words, lineno):
-    """One 'ip route' line. Returns network, next hop text and distance.
+    """One 'ip route' line: network, next hop address, exit interface, distance.
 
-    Two written forms are accepted: a dotted mask or a prefix length. The
+    The network is written with a dotted mask or a prefix length. Behind it
+    stands an address, an interface, or an interface and an address. The
     distance is the configured value when present, otherwise 1.
     """
     if "/" in words[2]:
         net = ipaddress.ip_network(words[2], strict=False)
-        nexthop = words[3]
-        rest = words[4:]
+        rest = words[3:]
     else:
         net = ipaddress.ip_network("%s/%s" % (words[2], words[3]), strict=False)
-        nexthop = words[4]
-        rest = words[5:]
+        rest = words[4:]
+    egress, nexthop = None, None
+    if is_ipv4(rest[0]):
+        nexthop, rest = rest[0], rest[1:]
+    else:
+        egress, rest = rest[0], rest[1:]
+        if rest and is_ipv4(rest[0]):
+            nexthop, rest = rest[0], rest[1:]
+    if nexthop and rest and not rest[0].isdigit() and rest[0] not in (
+            "name", "tag", "track", "permanent", "global", "multicast", "label", "table", "metric", "nexthop-vrf", "onlink"):
+        egress, rest = rest[0], rest[1:]  # FRR writes the interface behind the address
     distance = int(rest[0]) if rest and rest[0].isdigit() else 1
-    return {"net": net, "nexthop": clean(nexthop), "distance": distance, "line": lineno}
+    return {"net": net, "nexthop": clean(nexthop) if nexthop else None, "egress": clean(egress) if egress else None,
+            "distance": distance, "line": lineno, "vrf": ""}
 
 
 def numbered_acl_extended(name):
@@ -326,6 +406,9 @@ def _acl_addr(words, i, extended):
     not one contiguous run is matched by the bitwise test, not by a prefix.
     """
     t = words[i]
+    if "/" in t:  # FRR: a prefix instead of an address and a wildcard mask
+        net = ipaddress.IPv4Network(t, strict=False)
+        return (int(net.network_address), int(net.hostmask)), i + 1
     if t == "any":
         return (0, MASK32), i + 1
     if t == "host":
@@ -346,6 +429,8 @@ def acl_entry(words, kind, lineno, seq, raw):
     entry = {"line": lineno, "seq": seq, "action": words[0], "proto": "ip",
              "src": (0, MASK32), "dst": (0, MASK32), "dport": None,
              "established": False, "modelled": True, "raw": clean(raw)}
+    while words[-1] in ("log", "log-input"):  # says what to report, not what to match
+        words = words[:-1]
     try:
         if kind == "extended":
             entry["proto"] = words[1]
@@ -368,9 +453,10 @@ def acl_entry(words, kind, lineno, seq, raw):
 
 
 def acl_match(entry, proto, src_ip, dst_ip, dport):
-    """True when a packet matches a modelled entry. Established is recorded on
-    the entry but does not change the decision, so a packet is never dropped on
-    a field the model does not represent."""
+    """True when a packet matches a modelled entry. The packet stands for the
+    first one of a conversation, which an entry with established never matches."""
+    if entry["established"]:
+        return False
     if entry["proto"] != "ip" and entry["proto"] != proto:
         return False
     base, wild = entry["src"]
@@ -392,8 +478,11 @@ def acl_eval(entries, proto, src_ip, dst_ip, dport):
     """Walk a list in order. Returns (action, seq, skipped) where seq is the
     position of the matching line, or None for the deny at the end of every
     list, and skipped counts entries that could not be modelled and were passed
-    over rather than read as permit or deny."""
+    over rather than read as permit or deny. A list without any entry, or one
+    that is applied but not defined, lets everything pass."""
     skipped = 0
+    if not entries:
+        return "permit", None, 0
     for entry in entries:
         if not entry["modelled"]:
             skipped += 1
@@ -469,23 +558,54 @@ def load(paths):
 
 # ------------------------------------------------------------------- checks
 
+def default_network(name):
+    """The OSPF network type an interface has without a command, by its kind."""
+    return "point-to-point" if re.match(r"(?i)(serial|tunnel|dialer|multilink|virtual-template|pos|gre|wg|ppp)", name) else "broadcast"
+
+
+def elects(network):
+    """Network types that elect a designated router describe the link in another
+    way than those that do not."""
+    return network in ("broadcast", "non-broadcast")
+
+
+def ospf_trouble(dev_a, if_a, dev_b, if_b):
+    """Why the two ends do not become neighbours, or None. Both ends run OSPF."""
+    oa, ob = ospf_view(dev_a, if_a), ospf_view(dev_b, if_b)
+    if oa["passive"] or ob["passive"]:
+        return "passive on %s only" % (dev_a["name"] if oa["passive"] else dev_b["name"])
+    if oa["area"] != ob["area"]:
+        return "area %s against %s" % (oa["area"], ob["area"])
+    if router_id(dev_a) == router_id(dev_b):
+        return "both routers use router ID %s" % router_id(dev_a)
+    if oa["type"] != ob["type"]:
+        return "area type %s against %s" % (oa["type"], ob["type"])
+    if oa["hello"] != ob["hello"] and 0 not in (oa["hello"], ob["hello"]):
+        return "hello interval %d s against %d s" % (oa["hello"], ob["hello"])
+    if oa["dead"] != ob["dead"]:
+        return "dead interval %d s against %d s" % (oa["dead"], ob["dead"])
+    return None
+
+
 def ospf_view(dev, iface):
     """What OSPF would use on this interface, or None when OSPF does not run on it."""
     o = dev["ospf"]
     area = iface["area"]
     if area is None and o:
-        for addr in iface["addresses"]:
-            for net, net_area in o["networks"]:
-                if addr.version == net.version and addr.ip in net:
-                    area = net_area
+        fits = [(net.prefixlen, net_area) for addr in iface["addresses"] for net, net_area in o["networks"]
+                if addr.version == net.version and addr.ip in net]
+        if fits:  # the most specific statement decides, wherever it stands
+            area = max(fits, key=lambda f: f[0])[1]
     if area is None:
         return None
     o = o or {"router_id": None, "passive": set(), "active": set(), "passive_default": False, "area_type": {}}
     passive = iface["passive"]
     if passive is None:
         passive = iface["name"] in o["passive"] or (o["passive_default"] and iface["name"] not in o["active"])
-    hello = iface["hello"] if iface["hello"] is not None else 10
-    return {"area": area, "type": o["area_type"].get(area, "normal"), "network": iface["network"],
+    network = (iface["network"] or default_network(iface["name"])).replace("nonbroadcast", "non-broadcast")
+    slow = network == "non-broadcast" or network.startswith("point-to-multipoint")
+    hello = iface["hello"] if iface["hello"] is not None else 30 if slow else 10
+    return {"area": area, "type": o["area_type"].get(area, "normal"), "network": network,
             "hello": hello, "dead": iface["dead"] if iface["dead"] is not None else 4 * hello, "passive": passive}
 
 
@@ -512,6 +632,8 @@ def audit(devices):
             for addr in iface["addresses"]:
                 ends.append((dev, iface, addr))
 
+    # every device may use the same link-local address, and it tells nothing about who shares a wire
+    ends = [e for e in ends if not e[2].ip.is_link_local]
     owners = {}
     for dev, iface, addr in ends:
         owners.setdefault((str(addr.ip), iface["vrf"]), []).append((dev["name"], iface["name"]))
@@ -558,33 +680,19 @@ def audit(devices):
             add("WARNING", "ospf.one_side", "%s: OSPF runs on %s only" % (
                 where, dev_a["name"] if oa else dev_b["name"]))
             continue
-        # the order of these tests is the order in which a mismatch shows up on a real router
         if oa["passive"] and ob["passive"]:
-            status = "no session: both ends are passive"
-            add("INFO", "ospf.passive", "%s: %s" % (where, status))
+            add("INFO", "ospf.passive", "%s: no session: both ends are passive" % where)
             continue
-        if oa["passive"] or ob["passive"]:
-            status = "passive on %s only" % (dev_a["name"] if oa["passive"] else dev_b["name"])
-        elif oa["area"] != ob["area"]:
-            status = "area %s against %s" % (oa["area"], ob["area"])
-        elif router_id(dev_a) == router_id(dev_b):
-            status = "both routers use router ID %s" % router_id(dev_a)
-        elif oa["type"] != ob["type"]:
-            status = "area type %s against %s" % (oa["type"], ob["type"])
-        elif oa["network"] and ob["network"] and oa["network"] != ob["network"]:
-            status = "network type %s against %s" % (oa["network"], ob["network"])
-        elif oa["hello"] != ob["hello"]:
-            status = "hello interval %d s against %d s" % (oa["hello"], ob["hello"])
-        elif oa["dead"] != ob["dead"]:
-            status = "dead interval %d s against %d s" % (oa["dead"], ob["dead"])
-        else:
-            continue
-        add("PROBLEM", "ospf.session", "%s: OSPF neighbours cannot form, %s" % (where, status))
+        status = ospf_trouble(dev_a, if_a, dev_b, if_b)
+        if status:
+            add("PROBLEM", "ospf.session", "%s: OSPF neighbours cannot form, %s" % (where, status))
+        elif elects(oa["network"]) != elects(ob["network"]):
+            add("PROBLEM", "ospf.network_type", "%s: network type %s against %s: the neighbours form, but they describe "
+                "the link in different ways and no route is installed across it" % (where, oa["network"], ob["network"]))
 
     ip_owner = {}
     for dev, iface, addr in ends:
         ip_owner.setdefault(str(addr.ip), dev)
-    by_name = {d["name"]: d for d in devices}
     for dev in devices:
         b = dev["bgp"]
         if not b:
@@ -600,7 +708,7 @@ def audit(devices):
                 continue
             far = ip_owner.get(peer)
             if far is None:
-                add("INFO", "bgp.outside", "%s (AS %d): the address belongs to no device in this set" % (who, remote_as))
+                add("INFO", "bgp.outside", "%s (AS %s): the address belongs to no device in this set" % (who, remote_as))
                 continue
             if far is dev:
                 add("PROBLEM", "bgp.self", "%s points at the device's own address" % who)
@@ -613,12 +721,12 @@ def audit(devices):
             if not back:
                 add("PROBLEM", "bgp.half_open", "%s: %s has no neighbor statement pointing back" % (who, far["name"]))
                 continue
-            if fb["as"] != remote_as:
-                add("PROBLEM", "bgp.as_mismatch", "%s expects AS %d but %s is AS %d" % (who, remote_as, far["name"], fb["as"]))
+            if not as_fits(remote_as, b["as"], fb["as"]):
+                add("PROBLEM", "bgp.as_mismatch", "%s expects AS %s but %s is AS %d" % (who, remote_as, far["name"], fb["as"]))
             for back_peer, x in back:
                 their = x["remote_as"] if x["remote_as"] is not None else fb["groups"].get(x["group"] or "", {}).get("remote_as")
-                if their is not None and their != b["as"]:
-                    add("PROBLEM", "bgp.as_mismatch", "%s neighbor %s expects AS %d but %s is AS %d" % (
+                if their is not None and not as_fits(their, fb["as"], b["as"]):
+                    add("PROBLEM", "bgp.as_mismatch", "%s neighbor %s expects AS %s but %s is AS %d" % (
                         far["name"], back_peer, their, dev["name"], b["as"]))
 
     for dev in devices:
@@ -628,11 +736,14 @@ def audit(devices):
                 add("PROBLEM", "reference.undefined", "%s line %d: %s %s is used by %s but never defined" % (
                     dev["name"], lineno, kind, name, where))
         for (kind, name), lineno in sorted(dev["defined"].items()):
-            if (kind, name) not in used:
+            # other commands (NAT, SNMP, policy maps ...) name lists as well: any other place counts as use
+            if (kind, name) not in used and not any(
+                    name in words[1:] and not defines(words, name) for _n, words in dev["words"]):
                 add("INFO", "reference.unused", "%s line %d: %s %s is defined but never used" % (
                     dev["name"], lineno, kind, name))
         for vty in dev["vty"]:
-            if vty["login"] is not True:
+            # without a word about it a line asks for the password, and refuses everybody when none is set
+            if vty["login"] is False and not dev["aaa"]:
                 add("PROBLEM", "access.vty", "%s line %d: %s accepts a session without a login" % (
                     dev["name"], vty["line"], vty["name"]))
         for name, entries in sorted(dev["acls"].items()):
@@ -662,8 +773,8 @@ def audit(devices):
                     by_ip[str(addr.ip)] = dev
     for i, dev_a in enumerate(devices):
         for dev_b in devices[i + 1:]:
-            a_routes = {str(s["net"]): s["nexthop"] for s in dev_a["static"]}
-            b_routes = {str(s["net"]): s["nexthop"] for s in dev_b["static"]}
+            a_routes = {str(s["net"]): s["nexthop"] for s in dev_a["static"] if s["nexthop"] and not s["vrf"]}
+            b_routes = {str(s["net"]): s["nexthop"] for s in dev_b["static"] if s["nexthop"] and not s["vrf"]}
             for prefix in sorted(set(a_routes) & set(b_routes)):
                 if by_ip.get(a_routes[prefix]) is dev_b and by_ip.get(b_routes[prefix]) is dev_a:
                     add("PROBLEM", "route.loop", "%s and %s both send %s at each other: a forwarding loop" % (
@@ -671,6 +782,12 @@ def audit(devices):
     order = {"PROBLEM": 0, "WARNING": 1, "INFO": 2}
     findings = sorted(set(findings), key=lambda f: (order[f[0]], f[1], f[2]))
     return links, findings
+
+
+def defines(words, name):
+    """Is this line one that defines the list or map called name?"""
+    return words[0] in ("route-map", "access-list") and words[1] == name or words[:1] == ["neighbor"] and words[1] == name or (
+        words[0] in ("ip", "ipv6", "bgp") and words[1] in ("prefix-list", "access-list", "community-list", "as-path") and name in words[2:4])
 
 
 def link_rows(links):
@@ -686,21 +803,23 @@ def _iface_cost(iface):
 
 def ospf_adjacency(devices, links):
     """Neighbour edges for the shortest-path computation. An edge is kept on a
-    link whose two ends both run OSPF, are in the same area and are neither
-    passive. Returns a map from device name to a list of
-    (neighbour name, egress interface name, next hop address, outgoing cost)."""
-    adj = {d["name"]: [] for d in devices}
+    link whose two ends both run OSPF and become neighbours: the same tests as
+    in the audit, the MTU included. Returns, for each area, a map from device
+    name to a list of (neighbour name, egress interface name, next hop address,
+    outgoing cost)."""
+    areas = {}
     for dev_a, if_a, a, dev_b, if_b, b in links:
         if a.version != 4:
             continue
         oa, ob = ospf_view(dev_a, if_a), ospf_view(dev_b, if_b)
-        if oa is None or ob is None or oa["area"] != ob["area"]:
+        if oa is None or ob is None or if_a["vrf"] or if_a["mtu"] != if_b["mtu"]:
             continue
-        if oa["passive"] or ob["passive"]:
+        if ospf_trouble(dev_a, if_a, dev_b, if_b) or elects(oa["network"]) != elects(ob["network"]):
             continue
+        adj = areas.setdefault(oa["area"], {d["name"]: [] for d in devices})
         adj[dev_a["name"]].append((dev_b["name"], if_a["name"], str(b.ip), _iface_cost(if_a)))
         adj[dev_b["name"]].append((dev_a["name"], if_b["name"], str(a.ip), _iface_cost(if_b)))
-    return adj
+    return areas
 
 
 def ospf_spf(source, adj):
@@ -728,69 +847,126 @@ def ospf_spf(source, adj):
     return dist, firsthop
 
 
-def routing_table(dev, devices, links):
-    """The routing table of one device. Connected networks have distance 0.
-    Static routes are installed when their next hop sits in a connected network,
-    with the configured distance or 1. OSPF routes have distance 110 and the
-    path cost as the metric, with equal-cost next hops kept. BGP routes are not
-    computed. Each route carries its next hops as (egress interface, next hop
-    address); a connected route carries the egress interface and no next hop."""
-    routes = []
-    connected = []
-    for iface in dev["interfaces"].values():
-        if iface["shutdown"]:
-            continue
-        for addr in iface["addresses"]:
-            if addr.version != 4:
-                continue
-            connected.append((addr.network, iface["name"]))
-            routes.append({"net": addr.network, "ad": 0, "metric": 0, "kind": "connected",
-                           "hops": [(iface["name"], None)]})
+def _better(table, key, cost, net, hops):
+    """Keep the cheapest entry for a network, and the next hops of equal ones."""
+    if key not in table or cost < table[key][0]:
+        table[key] = [cost, net, list(hops)]
+    elif cost == table[key][0]:
+        table[key][2] += [h for h in hops if h not in table[key][2]]
 
-    def resolve(nexthop):
-        try:
-            ip = ipaddress.ip_address(nexthop)
-        except ValueError:
-            return None  # silent-ok: an interface-name next hop is not an address, so it has no connected resolution; the route is then not installed by design
-        for net, iface_name in connected:
-            if ip in net:
-                return iface_name
-        return None
 
-    for route in dev["static"]:
-        if route["net"].version != 4:
-            continue
-        egress = resolve(route["nexthop"])
-        if egress is None:
-            continue
-        routes.append({"net": route["net"], "ad": route["distance"], "metric": 0,
-                       "kind": "static", "hops": [(egress, route["nexthop"])]})
+def ospf_routes(dev, devices, links):
+    """OSPF routes of one device as {network: [cost, network, next hops]}.
 
-    adj = ospf_adjacency(devices, links)
-    dist, firsthop = ospf_spf(dev["name"], adj)
-    advertised = {}
+    Within an area the shortest path decides. Between areas traffic passes area
+    0: a border router (one in area 0 and in another area) tells each side the
+    networks of the other. A path inside an area wins over one through another
+    area, whatever the costs (RFC 2328, 11 and 16.2)."""
+    areas = ospf_adjacency(devices, links)
+    member, nets = {}, {}
     for other in devices:
-        if other["name"] not in dist:
-            continue
         for iface in other["interfaces"].values():
-            if iface["shutdown"] or ospf_view(other, iface) is None:
-                continue
-            for addr in iface["addresses"]:
-                if addr.version != 4:
-                    continue
-                cost = dist[other["name"]] + _iface_cost(iface)
-                hops = [] if other is dev else list(firsthop.get(other["name"], []))
-                key = str(addr.network)
-                if key not in advertised or cost < advertised[key][0]:
-                    advertised[key] = [cost, addr.network, list(hops)]
-                elif cost == advertised[key][0]:
-                    for hop in hops:
-                        if hop not in advertised[key][2]:
-                            advertised[key][2].append(hop)
-    for cost, net, hops in advertised.values():
+            view = None if iface["shutdown"] or iface["vrf"] else ospf_view(other, iface)
+            if view:
+                member.setdefault(other["name"], set()).add(view["area"])
+                for addr in iface["addresses"]:
+                    if addr.version == 4:
+                        nets.setdefault((other["name"], view["area"]), []).append((addr.network, _iface_cost(iface)))
+    zero, done = "0.0.0.0", {}
+
+    def inside(name, area):
+        """(networks of the area, distance and first hops to each of its routers)"""
+        if (name, area) not in done:
+            adj = areas.get(area, {d["name"]: [] for d in devices})
+            dist, first = ospf_spf(name, adj)
+            table = {}
+            for other in dist:
+                for net, cost in nets.get((other, area), []):
+                    _better(table, str(net), dist[other] + cost, net, first[other])
+            done[(name, area)] = (table, dist, first)
+        return done[(name, area)]
+
+    borders = [n for n, a in member.items() if zero in a and len(a) > 1]
+
+    def best(name):
+        """Every network as this router sees it: its own areas, then the others by way of the borders."""
+        own = {}
+        for area in member.get(name, ()):
+            for key, (cost, net, hops) in inside(name, area)[0].items():
+                _better(own, key, cost, net, hops)
+        far = {}
+        if zero in member.get(name, ()):
+            _table, dist, first = inside(name, zero)
+            for border in borders:
+                if border in dist and border != name:
+                    for area in member[border] - {zero}:
+                        for key, (cost, net, _hops) in inside(border, area)[0].items():
+                            _better(far, key, dist[border] + cost, net, first[border])
+        else:
+            for area in member.get(name, ()):
+                _table, dist, first = inside(name, area)
+                for border in borders:
+                    if border in dist:
+                        for key, (cost, net, _hops) in best(border).items():
+                            _better(far, key, dist[border] + cost, net, first[border])
+        return dict(far, **own)
+
+    return best(dev["name"])
+
+
+def routing_table(dev, devices, links):
+    """The routing table of one device, without the interfaces in a VRF.
+    Connected networks have distance 0. Static routes are installed when their
+    next hop can be reached through another route, the default route excepted,
+    with the configured distance or 1. OSPF routes have distance 110 and the
+    path cost as the metric, with equal-cost next hops kept. BGP routes and
+    routes redistributed into OSPF are not computed. Each route carries its next
+    hops as (egress interface, next hop address); a connected route carries the
+    egress interface and no next hop. A route to Null0 has no next hop at all."""
+    routes = []
+    live = {}
+    for iface in dev["interfaces"].values():
+        if iface["shutdown"] or iface["vrf"]:
+            continue
+        live[iface["name"]] = iface
+        for addr in iface["addresses"]:
+            if addr.version == 4:
+                routes.append({"net": addr.network, "ad": 0, "metric": 0, "kind": "connected",
+                               "hops": [(iface["name"], None)]})
+    for cost, net, hops in ospf_routes(dev, devices, links).values():
         if hops:
             routes.append({"net": net, "ad": 110, "metric": cost, "kind": "ospf", "hops": hops})
-    return routes
+    waiting = [r for r in dev["static"] if r["net"].version == 4 and not r["vrf"]]
+    while True:
+        # a next hop may be reached through another static route, so go on until nothing is added
+        ready = []
+        for route in waiting:
+            if route["egress"] and route["egress"].lower() in ("null0", "blackhole", "reject"):
+                hops = []
+            elif route["egress"]:
+                if route["egress"] not in live:
+                    continue
+                hops = [(route["egress"], route["nexthop"])]
+            else:
+                via = lookup([r for r in routes if r["net"].prefixlen], ipaddress.ip_address(route["nexthop"]))
+                if via is None or not via["hops"]:
+                    continue
+                hops = [(egress, hop or route["nexthop"]) for egress, hop in via["hops"]]
+            ready.append(route)
+            routes.append({"net": route["net"], "ad": route["distance"], "metric": 0, "kind": "static", "hops": hops})
+        waiting = [r for r in waiting if r not in ready]
+        if not ready:
+            break
+    # several static routes of one distance to one network share the traffic
+    merged, seen = [], {}
+    for route in routes:
+        key = (route["net"], route["ad"], route["kind"])
+        if route["kind"] == "static" and key in seen:
+            seen[key]["hops"] += [h for h in route["hops"] if h not in seen[key]["hops"]]
+        else:
+            seen[key] = route
+            merged.append(route)
+    return merged
 
 
 def lookup(routes, dst_ip):
@@ -806,8 +982,9 @@ def lookup(routes, dst_ip):
     return best
 
 
-def _line_text(seq):
-    return " line %d" % seq if seq is not None else " (the deny at the end of the list)"
+def _line_text(seq, action="deny", skipped=0):
+    text = " line %d" % seq if seq is not None else " (the deny at the end of the list)" if action == "deny" else " (the list has no entry)"
+    return text + (" (%d line(s) before it are not modelled)" % skipped if skipped else "")
 
 
 def owner_maps(devices):
@@ -816,7 +993,7 @@ def owner_maps(devices):
     owner, owner_iface = {}, {}
     for dev in devices:
         for iface in dev["interfaces"].values():
-            if iface["shutdown"]:
+            if iface["shutdown"] or iface["vrf"]:
                 continue
             for addr in iface["addresses"]:
                 if addr.version == 4:
@@ -843,7 +1020,9 @@ def target_address(dev):
 def trace(devices, links, source_name, destination, proto="ip", dport=None, sport=None, source_address=None):
     """Follow the routing tables from a device to a destination address, hop by
     hop, applying the outbound list on each egress interface and the inbound
-    list on each ingress interface. Returns a dict describing the end state and
+    list on each ingress interface. A packet with an address of the first device
+    was made there, and a router does not filter its own packets on the way out;
+    with another source address it only passes through. Returns a dict describing the end state and
     a human-readable log. End states: delivered, dropped, no route, loop, or
     leaves (the next hop is on no device)."""
     by_name = {d["name"]: d for d in devices}
@@ -879,14 +1058,17 @@ def trace(devices, links, source_name, destination, proto="ip", dport=None, spor
         if route is None:
             log.append("%s: no route to %s" % (cur["name"], destination))
             return {"result": "no route", "device": cur["name"], "log": log}
+        if not route["hops"]:
+            log.append("%s: %s route %s discards the packet" % (cur["name"], route["kind"], route["net"]))
+            return {"result": "discarded", "device": cur["name"], "net": str(route["net"]), "log": log}
         egress_name, nexthop = route["hops"][0]
         nexthop_ip = str(dst_obj) if nexthop is None else nexthop
         egress_if = cur["interfaces"].get(egress_name)
         log.append("%s: %s route %s, next hop %s via %s" % (
             cur["name"], route["kind"], route["net"], nexthop_ip, egress_name))
-        if egress_if and egress_if["acl_out"]:
+        if egress_if and egress_if["acl_out"] and str(source_address) not in (device_addresses(cur) if len(visited) == 1 else ()):
             action, seq, skipped = acl_eval(cur["acls"].get(egress_if["acl_out"], []), proto, src_int, dst_int, dport)
-            log.append("    out %s on %s: %s%s" % (egress_if["acl_out"], egress_name, action, _line_text(seq)))
+            log.append("    out %s on %s: %s%s" % (egress_if["acl_out"], egress_name, action, _line_text(seq, action, skipped)))
             if action == "deny":
                 return {"result": "dropped", "device": cur["name"], "list": egress_if["acl_out"],
                         "direction": "out", "seq": seq, "log": log}
@@ -897,7 +1079,7 @@ def trace(devices, links, source_name, destination, proto="ip", dport=None, spor
         in_dev, in_if = owner_iface[nexthop_ip]
         if in_if["acl_in"]:
             action, seq, skipped = acl_eval(far["acls"].get(in_if["acl_in"], []), proto, src_int, dst_int, dport)
-            log.append("    in %s on %s %s: %s%s" % (in_if["acl_in"], far["name"], in_if["name"], action, _line_text(seq)))
+            log.append("    in %s on %s %s: %s%s" % (in_if["acl_in"], far["name"], in_if["name"], action, _line_text(seq, action, skipped)))
             if action == "deny":
                 return {"result": "dropped", "device": far["name"], "list": in_if["acl_in"],
                         "direction": "in", "seq": seq, "log": log}
@@ -915,6 +1097,8 @@ def trace_reason(result):
         return "delivered at %s" % result["device"]
     if kind == "no route":
         return "no route at %s" % result["device"]
+    if kind == "discarded":
+        return "discarded at %s by the route %s" % (result["device"], result["net"])
     if kind == "loop":
         return "forwarding loop %s" % " -> ".join(result["devices"])
     if kind == "leaves":
@@ -968,12 +1152,17 @@ def format_routes(dev, devices, links):
     for route in sorted(routes, key=lambda r: (r["net"].version, int(r["net"].network_address),
                                                r["net"].prefixlen, r["ad"], r["metric"])):
         hops = ", ".join(("%s via %s" % (nexthop, egress)) if nexthop else ("directly connected, %s" % egress)
-                         for egress, nexthop in route["hops"])
+                         for egress, nexthop in route["hops"]) or "discards (Null0)"
         if route["kind"] == "ospf":
             out.append("    %-18s [%d/%d] %s %s" % (route["net"], route["ad"], route["metric"], route["kind"], hops))
         else:
             out.append("    %-18s [%d] %s %s" % (route["net"], route["ad"], route["kind"], hops))
     out.append("    BGP routes are not computed.")
+    told = ["%s (%s)" % (d["name"], ", ".join(sorted(set(d["redistributed"])))) for d in devices if d["redistributed"]]
+    if told:
+        out.append("    Missing here: what these devices add to OSPF from elsewhere: %s." % "; ".join(told))
+    if any(i["vrf"] for i in dev["interfaces"].values()):
+        out.append("    Interfaces in a VRF are left out.")
     return out
 
 
@@ -1037,7 +1226,7 @@ def main(argv=None):
                 raise AuditError("no device called %s" % args.test_acl[0])
             action, seq, skipped = test_acl(dev, args.test_acl[1], args.test_acl[2])
             note = "" if not skipped else " (%d entry/entries could not be modelled and were skipped)" % skipped
-            print("%s%s%s" % (action, _line_text(seq), note))
+            print("%s%s%s" % (action, _line_text(seq, action), note))
             return 0
     except AuditError as exc:
         print("error: %s" % exc, file=sys.stderr)
@@ -1111,7 +1300,8 @@ def selftest():
             ("hello timer", dict(extra_if="ip ospf hello-interval 30;ip ospf dead-interval 40"), "ospf.session", "hello interval 10 s against 30 s"),
             ("dead timer", dict(extra_if="ip ospf dead-interval 120"), "ospf.session", "dead interval 40 s against 120 s"),
             ("dead timer follows hello", dict(extra_if="ip ospf hello-interval 5"), "ospf.session", "hello interval 10 s against 5 s"),
-            ("network type", dict(extra_if="ip ospf network point-to-point"), None, ""),
+            ("network type", dict(extra_if="ip ospf network point-to-point"), "ospf.network_type", "network type broadcast against point-to-point"),
+            ("network type with other timers", dict(extra_if="ip ospf network non-broadcast"), "ospf.session", "hello interval 10 s against 30 s"),
             ("area", dict(extra_if="ip ospf 1 area 1"), "ospf.session", "area 0.0.0.0 against 0.0.0.1"),
             ("passive one side", dict(extra_ospf="passive-interface GigabitEthernet0/0"), "ospf.session", "passive on r2 only"),
             ("passive default", dict(extra_ospf="passive-interface default"), "ospf.session", "passive on r2 only"),
@@ -1139,7 +1329,31 @@ def selftest():
     links, found, kinds = findings_of([good[0], good[1].replace(" login local", " no login")])
     check("vty without login", "access.vty" in kinds, repr(found))
     links, found, kinds = findings_of([good[0], good[1].replace("line vty 0 4\n login local\n", "line vty 0 4\n transport input ssh\n")])
-    check("vty with no login line at all", "access.vty" in kinds, repr(found))
+    check("a vty without a word about login asks for the password", "access.vty" not in kinds, repr(found))
+
+    # ---- forms of real configurations
+    def kinds_of(extra, base=good[1]):
+        found = findings_of([good[0], base + extra])[1]
+        return [(c, t) for _s, c, t in found if c not in ("parse.ignored",)]
+
+    check("addresses that are not in the configuration", kinds_of("interface Gi0/8\n ip address dhcp\n!\ninterface Gi0/9\n ip address negotiated\n") == [])
+    check("the most specific network statement gives the area", ospf_view(parse_config(
+        "interface eth0\n ip address 10.1.0.1 255.255.0.0\nrouter ospf 1\n network 10.1.0.0 0.0.255.255 area 1\n network 0.0.0.0 255.255.255.255 area 0\n", "x"),
+        {"addresses": [ipaddress.ip_interface("10.1.0.1/16")], "area": None, "passive": None, "name": "eth0", "hello": None, "dead": None,
+         "network": None})["area"] == "0.0.0.1")
+    got = kinds_of("route-map RM permit 10\n match ip address PL-A 20\n match community CL exact-match\n!\nip community-list standard CL permit 1:1\n"
+                   "access-list 20 permit any\naccess-list 30 permit any\nsnmp-server community x RO 30\naccess-list 31 permit any\n"
+                   "router ospf 1\n redistribute static subnets route-map RM\n redistribute connected route-map RM-NONE\n!\n")
+    check("names used in other commands", [t.split(": ", 1)[1].split(" is ")[0] for _c, t in got]
+          == ["access-list PL-A", "route-map RM-NONE", "access-list 31"], repr(got))
+    for word, asn, ok in (("external", 65002, True), ("internal", 65002, False), ("internal", 65001, True), ("external", 65001, False), ("0.65001", 65002, True)):
+        pair = [ios("r1", "10.0.0.1", [("10.1.12.1", "255.255.255.252")], 65001, [("10.1.12.2", asn)]),
+                ios("r2", "10.0.0.2", [("10.1.12.2", "255.255.255.252")], asn, [("10.1.12.1", 65001)]).replace("remote-as 65001", "remote-as " + word)]
+        got = findings_of(pair)[1]
+        check("remote-as %s with AS %d" % (word, asn), ("bgp.as_mismatch" not in [c for _s, c, _t in got]) is ok and "no remote AS" not in repr(got), repr(got))
+    local = ["hostname q%d\ninterface eth0\n ipv6 address fe80::1/64\n ipv6 address 2001:db8::%d/64\n" % (i, i) for i in (1, 2)]
+    links, found, kinds = findings_of(local)
+    check("the same link-local address on two devices is normal", not found and len(links) == 1, repr(found))
 
     # FRR style: prefix lengths, interface-level OSPF, area written as a number or dotted
     frr = ["hostname f%d\n!\ninterface eth0\n ip address 10.2.0.%d/31\n ip ospf area %s\n%s!\ninterface lo\n ip address 10.9.9.%d/32\n"
@@ -1274,9 +1488,13 @@ def selftest():
         # rb -> ra loopback: dropped inbound on ra by BLOCK line 1 (source is rb's loopback).
         code, out, err = run(ra_path, rb_path, "--trace", "rb", "10.9.0.1")
         check("--trace dropped inbound", code == 0 and "dropped at ra by BLOCK in line 1" in out, out + err)
-        # ra -> rb telnet: dropped outbound on ra by OUTB line 1 (tcp eq 23).
+        # the same telnet started on ra itself passes: a router does not filter its own packets on the way out
         code, out, err = run(ra_path, rb_path, "--trace", "ra", "10.9.0.2",
                              "--proto", "tcp", "--dport", "23", "--source-address", "10.9.0.1")
+        check("--trace own packets are not filtered outbound", code == 0 and "delivered at rb" in out, out + err)
+        # telnet of a host behind ra: dropped outbound on ra by OUTB line 1 (tcp eq 23).
+        code, out, err = run(ra_path, rb_path, "--trace", "ra", "10.9.0.2",
+                             "--proto", "tcp", "--dport", "23", "--source-address", "10.0.1.50")
         check("--trace dropped outbound", code == 0 and "dropped at ra by OUTB out line 1" in out, out + err)
         code, out, err = run(ra_path, rb_path, "--trace", "ra", "192.0.2.7")
         check("--trace no route", code == 0 and "no route at ra" in out, out + err)
@@ -1317,7 +1535,7 @@ def selftest():
               "ip access-list extended NC\n"
               " permit ip 10.0.1.0 0.255.0.255 any\n!\n"
               "ip access-list extended UM\n"
-              " permit tcp any any eq 80 log\n"
+              " permit tcp any any eq 80 fragments\n"
               " permit ip any any\n!\n"
               "access-list 100 permit tcp any any eq 22\n"
               "access-list 100 deny ip any any\n")
@@ -1339,6 +1557,47 @@ def selftest():
         # The unmodelled entry is skipped, not read as permit, so the packet falls through to line 2.
         check("unmodelled entry is skipped in matching", test_acl(fw_dev, "UM", "tcp 10.0.0.9 192.0.2.4 80") == ("permit", 2, 1))
         check("numbered extended list parsed", test_acl(fw_dev, "100", "tcp 10.0.0.9 192.0.2.4 22") == ("permit", 1, 0))
+        more = parse_config("interface eth0\n ip address 10.0.0.1/24\n ip access-group NONE in\nip access-list extended N\n 20 deny ip any any log\n"
+                            " 10 permit tcp any any eq 22 log-input\n!\nip access-list extended EST\n permit tcp any any established\n!\n"
+                            "access-list F seq 10 deny 10.0.0.0/8\naccess-list F seq 5 permit 10.1.0.0/16\naccess-list F seq 20 permit any\n"
+                            "access-list G permit ip 10.1.0.0/16 any\n", "m")
+        for name, spec, want in (("N", "tcp 10.0.0.9 192.0.2.4 22", ("permit", 10, 0)), ("N", "udp 10.0.0.9 192.0.2.4 22", ("deny", 20, 0)),
+                                 ("EST", "tcp 10.0.0.9 192.0.2.4 22", ("deny", None, 0)), ("F", "ip 10.1.2.3 192.0.2.4", ("permit", 5, 0)),
+                                 ("F", "ip 10.2.2.3 192.0.2.4", ("deny", 10, 0)), ("G", "ip 10.1.2.3 192.0.2.4", ("permit", 1, 0))):
+            check("list %s, %s" % (name, spec), test_acl(more, name, spec) == want, repr(test_acl(more, name, spec)))
+        check("a list that is not defined lets everything pass", acl_eval(more["acls"].get("NONE", []), "ip", 1, 2, None)[0] == "permit")
+
+        # ---- static routes: exit interface, Null0, a next hop behind another route, two for one network
+        st = parse_config("interface eth0\n ip address 10.0.0.1 255.255.255.0\ninterface eth1\n ip address 10.0.1.1 255.255.255.0\n vrf forwarding M\n"
+                          "ip route 10.5.0.0 255.255.0.0 10.0.0.2\nip route 10.6.0.0 255.255.0.0 10.5.0.9\nip route 10.7.0.0 255.255.0.0 Null0\n"
+                          "ip route 10.7.1.0 255.255.255.0 eth0 10.0.0.3 200 name x\nip route 10.8.0.0/16 10.0.0.4 eth0\nip route 10.9.0.0/16 10.0.1.9\n"
+                          "ip route vrf M 10.10.0.0 255.255.0.0 10.0.1.9\nip route 0.0.0.0 0.0.0.0 10.0.0.2\nip route 0.0.0.0 0.0.0.0 10.0.0.3\nip route 10.11.0.0/16 172.16.0.1\n", "st")
+        got = {str(r["net"]): (r["ad"], r["hops"]) for r in routing_table(st, [st], [])}
+        check("static routes", got == {
+            "10.0.0.0/24": (0, [("eth0", None)]), "10.5.0.0/16": (1, [("eth0", "10.0.0.2")]), "10.6.0.0/16": (1, [("eth0", "10.0.0.2")]),
+            "10.7.0.0/16": (1, []), "10.7.1.0/24": (200, [("eth0", "10.0.0.3")]), "10.8.0.0/16": (1, [("eth0", "10.0.0.4")]),
+            "0.0.0.0/0": (1, [("eth0", "10.0.0.2"), ("eth0", "10.0.0.3")])}, repr(got))
+        check("a route to Null0 discards", trace([st], [], "st", "10.7.2.2")["result"] == "discarded")
+
+        # ---- three areas in a row: 1 - 0 - 2, and a cheap link that only looks like a short cut
+        def rtr(name, ifaces):
+            return parse_config("hostname %s\n" % name + "".join(
+                "interface %s\n ip address %s\n ip ospf area %s\n ip ospf cost %d\n" % x for x in ifaces) + "router ospf 1\n router-id %s\n" % ifaces[0][1].split("/")[0], name)
+
+        multi = [rtr("a", [("lo0", "10.0.0.1/32", 1, 1), ("e0", "10.1.1.1/30", 1, 10), ("e9", "10.9.9.1/30", 1, 1)]),
+                 rtr("b", [("lo0", "10.0.0.2/32", 0, 1), ("e0", "10.1.1.2/30", 1, 10), ("e1", "10.1.0.1/30", 0, 10)]),
+                 rtr("c", [("lo0", "10.0.0.3/32", 0, 1), ("e0", "10.1.0.2/30", 0, 10), ("e1", "10.1.2.1/30", 2, 10)]),
+                 rtr("d", [("lo0", "10.0.0.4/32", 2, 1), ("e0", "10.1.2.2/30", 2, 10), ("e9", "10.9.9.2/30", 2, 1)])]
+        mlinks, mfound = audit(multi)
+        got = {str(r["net"]): (r["metric"], r["hops"]) for r in routing_table(multi[0], multi, mlinks) if r["kind"] == "ospf"}
+        check("routes across three areas", got.get("10.0.0.4/32") == (31, [("e0", "10.1.1.2")]) and got.get("10.0.0.3/32") == (21, [("e0", "10.1.1.2")]), repr(got))
+        check("areas that do not touch area 0 exchange nothing", "10.0.0.4/32" not in [
+            str(r["net"]) for r in routing_table(multi[0], [multi[0], multi[3]], audit([multi[0], multi[3]])[0])])
+        for iface in multi[1]["interfaces"].values():
+            if iface["name"] == "e0":
+                iface["mtu"] = 9000
+        check("no route over a link whose neighbours cannot form",
+              not [r for r in routing_table(multi[0], multi, audit(multi)[0]) if r["kind"] == "ospf"])
         fw_path = put2("fw.cfg", fw)
         code, out, err = run(fw_path, "--test-acl", "fw", "FILTER", "tcp 10.9.9.9 192.0.2.4 80")
         check("--test-acl flag", code == 0 and out.strip().startswith("permit") and "line 3" in out, out + err)

@@ -12,14 +12,19 @@ Ways to receive:
       --remote-as N            the router's AS number (required with --peer)
       --router-id X            the BGP identifier we announce (an IPv4 address)
       --port N                 TCP port (default 179)
-      --passive                wait for the router to connect to us
+      --passive                wait for the router to connect to us; only its
+                               address is let in
       --hold N                 hold time in seconds we propose (default 90)
 
 What it decodes (both ways, the same code):
   BGP UPDATE: withdrawn routes, path attributes (ORIGIN, AS_PATH with 2-byte and
   4-byte AS numbers, NEXT_HOP, MED, LOCAL_PREF, communities, large communities,
-  extended communities), IPv4 and IPv6 unicast prefixes, EVPN route types 1 to 5,
-  and BGP link-state node, link and prefix NLRI with their descriptors.
+  extended communities), IPv4 and IPv6 unicast prefixes, several paths per
+  prefix (ADD-PATH) in BMP, EVPN route types 1 to 5, and BGP link-state node,
+  link and prefix NLRI with their descriptors.
+
+A BMP peer that goes down takes its routes with it, as RFC 7854 says. The
+routes before and after the router's import policy are kept apart.
 
 Output:
   an event line per change, with a time; a summary on exit.
@@ -42,8 +47,10 @@ No message from the network is ever trusted: every length is bounds-checked and
 a malformed message is counted and reported, never allowed to raise or loop.
 """
 import argparse
+import collections
 import contextlib
 import io
+import ipaddress
 import json
 import os
 import random
@@ -59,6 +66,10 @@ BGP_MARKER = b"\xff" * 16
 MAX_BGP = 65535          # largest BGP message this reads
 MAX_BMP = 1 << 24        # largest BMP message this reads
 DEFAULT_MAX_ROUTES = 500000
+MAX_EVENTS_KEPT = 200000  # the newest events held in memory; --events writes all of them
+# Encapsulations whose EVPN label field is a 24-bit network number (RFC 8365):
+# VXLAN, NVGRE, VXLAN-GPE, GENEVE. Otherwise the upper 20 bits are an MPLS label.
+VNI_TUNNELS = (8, 9, 12, 19)
 
 # Address family and subsequent family numbers this tool understands.
 AFI_IPV4, AFI_IPV6, AFI_L2VPN, AFI_LS = 1, 2, 25, 16388
@@ -172,16 +183,25 @@ def fmt_rd(raw):
     return "0x" + raw.hex()
 
 
-def fmt_label(raw):
-    """An MPLS label / VNI field (3 bytes). The high 20 bits carry the value."""
-    if len(raw) != 3:
-        return 0
-    return ((raw[0] << 16) | (raw[1] << 8) | raw[2]) >> 4
+def label_of(raw, vni):
+    """The label field (3 bytes) as its name and value: a network number, or
+    an MPLS label in the high 20 bits."""
+    value = int.from_bytes(raw, "big")
+    return ("vni", value) if vni else ("label", value >> 4)
+
+
+def fmt_nexthop(raw):
+    """A next hop; VPN families put 8 zero bytes in front, IPv6 may add a link-local address."""
+    if len(raw) in (12, 24, 48):
+        raw = raw[8:]
+    return fmt_ip(raw[:16] if len(raw) >= 16 else raw) if len(raw) in (4, 16, 32, 40) else None
 
 
 def fmt_router_id(raw):
     if len(raw) == 4:
         return fmt_ip(raw)
+    if len(raw) == 8:   # an OSPF network: the designated router and its address there
+        return "net:" + fmt_ip(raw[4:])
     if len(raw) in (6, 7):
         h = raw.hex()
         base = ".".join(h[i:i + 4] for i in range(0, 12, 4))
@@ -189,18 +209,20 @@ def fmt_router_id(raw):
     return "0x" + raw.hex()
 
 
-def read_prefixes(r, maxbits, family):
-    """NLRI as length-prefixed bit strings. Returns a list of 'addr/bits'."""
+def read_prefixes(r, maxbits, family, paths=False):
+    """NLRI as length-prefixed bit strings. Returns a list of 'addr/bits'.
+    With paths, each has a path number in front (RFC 7911)."""
     width = maxbits // 8
     out = []
     while r.remaining() > 0:
+        path = " path %d" % r.u32() if paths else ""
         bits = r.u8()
         if bits > maxbits:
             raise BGPError("prefix length %d exceeds %d bits" % (bits, maxbits))
         nbytes = (bits + 7) // 8
         raw = r.take(nbytes)
         full = raw + bytes(width - nbytes)
-        out.append("%s/%d" % (socket.inet_ntop(family, full), bits))
+        out.append("%s/%d%s" % (socket.inet_ntop(family, full), bits, path))
     return out
 
 
@@ -237,8 +259,33 @@ def decode_as_path(r, as4):
     parts = []
     for segtype, ases in segments:
         joined = " ".join(str(a) for a in ases)
-        parts.append("{%s}" % joined if segtype == 1 else joined)
+        # sets in braces; inside a confederation ( ) for a sequence and [ ] for a set
+        parts.append({1: "{%s}", 3: "(%s)", 4: "[%s]"}.get(segtype, "%s") % joined)
     return segments, " ".join(p for p in parts if p)
+
+
+def merge_as4_path(old, new):
+    """The real path from AS_PATH with 2-byte numbers and AS4_PATH (RFC 6793)."""
+    def length(segments):
+        return sum({1: 1, 2: len(a)}.get(t, 0) for t, a in segments)
+    extra = length(old) - length(new)
+    if extra < 0:
+        return old
+    out = []
+    for kind, ases in old:      # what older routers put in front stays
+        if extra <= 0:
+            break
+        size = {1: 1, 2: len(ases)}.get(kind, 0)
+        out.append((kind, ases[:extra] if kind == 2 else ases))
+        extra -= size
+    if out and new and out[-1][0] == 2 == new[0][0]:
+        return out[:-1] + [(2, out[-1][1] + new[0][1])] + list(new[1:])
+    return out + list(new)
+
+
+def path_text(segments):
+    forms = {1: "{%s}", 3: "(%s)", 4: "[%s]"}
+    return " ".join(forms.get(t, "%s") % " ".join(map(str, a)) for t, a in segments if a)
 
 
 def decode_communities(r):
@@ -283,10 +330,11 @@ def parse_ls_attr(r):
     return a
 
 
-def parse_path_attrs(r, as4):
+def parse_path_attrs(r, as4, addpath=()):
     """Every path attribute. MP_REACH and MP_UNREACH turn into route lists kept
     under the private keys '_announce' and '_withdraw'."""
     attrs = {"_announce": [], "_withdraw": []}
+    reach, as4_path = [], None
     while r.remaining() > 0:
         flags = r.u8()
         atype = r.u8()
@@ -308,20 +356,32 @@ def parse_path_attrs(r, as4):
             attrs["atomic_aggregate"] = True
         elif atype == 7:
             raw = v.rest()
-            attrs["aggregator"] = clean(raw)
+            size = 4 if as4 else 2
+            if len(raw) != size + 4:
+                raise BGPError("AGGREGATOR has %d bytes" % len(raw))
+            attrs["aggregator"] = "%d %s" % (int.from_bytes(raw[:size], "big"), fmt_ip(raw[size:]))
         elif atype == 8:
             attrs["communities"] = decode_communities(v)
         elif atype == 14:
-            attrs["_announce"] += decode_mp_reach(v)
+            reach.append(v)     # read below: how to read EVPN depends on the communities
         elif atype == 15:
-            attrs["_withdraw"] += decode_mp_unreach(v)
+            attrs["_withdraw"] += decode_mp_unreach(v, addpath)
         elif atype == 16:
             attrs["ext_communities"] = decode_ext_communities(v)
+        elif atype == 17 and not as4:
+            as4_path = decode_as_path(v, True)[0]
         elif atype == 29:
             attrs["ls_attr"] = parse_ls_attr(v)
         elif atype == 32:
             attrs["large_communities"] = decode_large_communities(v)
         # any other attribute type is accepted and its bytes are skipped
+    if as4_path and "as_path" in attrs:
+        merged = merge_as4_path([tuple(x) for x in attrs["as_path_segments"]], as4_path)
+        attrs["as_path_segments"] = [[t, a] for t, a in merged]
+        attrs["as_path"] = path_text(merged)
+    vni = any(c.startswith("0x030c:") and int(c[-4:], 16) in VNI_TUNNELS for c in attrs.get("ext_communities", ()))
+    for v in reach:
+        attrs["_announce"] += decode_mp_reach(v, addpath, vni)
     return attrs
 
 
@@ -331,33 +391,35 @@ def family_label(afi, safi):
     return table.get((afi, safi), "AFI %d SAFI %d" % (afi, safi))
 
 
-def decode_mp_reach(v):
+def decode_mp_reach(v, addpath=(), vni=False):
     afi = v.u16()
     safi = v.u8()
     nhlen = v.u8()
-    nexthop = v.take(nhlen)
+    nexthop = fmt_nexthop(v.take(nhlen))
     v.u8()  # reserved byte (an unused SNPA count)
-    return decode_family_nlri(afi, safi, v, nexthop=nexthop)
+    routes = decode_family_nlri(afi, safi, v, (afi, safi) in addpath, vni)
+    for route in routes:
+        if nexthop:
+            route.fields["next_hop"] = nexthop
+    return routes
 
 
-def decode_mp_unreach(v):
+def decode_mp_unreach(v, addpath=()):
     afi = v.u16()
     safi = v.u8()
-    return decode_family_nlri(afi, safi, v, nexthop=b"")
+    return decode_family_nlri(afi, safi, v, (afi, safi) in addpath)
 
 
-def decode_family_nlri(afi, safi, v, nexthop):
+def decode_family_nlri(afi, safi, v, paths=False, vni=False):
     label = family_label(afi, safi)
     if (afi, safi) == (AFI_IPV4, SAFI_UNICAST):
-        nh = {"next_hop": fmt_ip(nexthop[:4])} if nexthop else {}
-        return [Route(FAM_V4, p, p, dict(nh)) for p in read_prefixes(v, 32, socket.AF_INET)]
+        return [Route(FAM_V4, p, p) for p in read_prefixes(v, 32, socket.AF_INET, paths)]
     if (afi, safi) == (AFI_IPV6, SAFI_UNICAST):
-        nh = {"next_hop": fmt_ip(nexthop[:16])} if len(nexthop) >= 16 else {}
-        return [Route(FAM_V6, p, p, dict(nh)) for p in read_prefixes(v, 128, socket.AF_INET6)]
+        return [Route(FAM_V6, p, p) for p in read_prefixes(v, 128, socket.AF_INET6, paths)]
     if (afi, safi) == (AFI_L2VPN, SAFI_EVPN):
-        return decode_evpn(v)
+        return decode_evpn(v, paths, vni)
     if (afi, safi) == (AFI_LS, SAFI_LS):
-        return decode_linkstate(v)
+        return decode_linkstate(v, paths)
     # a family this tool does not model: consume the bytes, report none
     v.rest()
     return [Route(label, "unknown:%d:%d" % (afi, safi), "unsupported family %s" % label, {})]
@@ -369,9 +431,13 @@ def _evpn_ip(raw):
     return fmt_ip(raw) if raw else "-"
 
 
-def decode_evpn(r):
+def decode_evpn(r, paths=False, vni=False):
+    """The keys hold what RFC 7432 counts to the identity of a route: the
+    Ethernet tag and the address do, the segment of a MAC and the labels do not."""
     out = []
     while r.remaining() > 0:
+        if paths:
+            r.u32()
         rtype = r.u8()
         rlen = r.u8()
         v = r.sub(rlen)
@@ -383,7 +449,7 @@ def decode_evpn(r):
             text = "EVPN A-D rd=%s esi=%s etag=%d" % (fmt_rd(rd), fmt_esi(esi), etag)
             out.append(Route(FAM_EVPN, "evpn1|%s|%s|%d" % (fmt_rd(rd), fmt_esi(esi), etag), text,
                              {"type": 1, "rd": fmt_rd(rd), "esi": fmt_esi(esi), "eth_tag": etag,
-                              "vni": fmt_label(label)}))
+                              label_of(label, vni)[0]: label_of(label, vni)[1]}))
         elif rtype == 2:
             rd = v.take(8)
             esi = v.take(10)
@@ -394,10 +460,11 @@ def decode_evpn(r):
             ip = v.take(iplen // 8) if iplen else b""
             label1 = v.take(3)
             ipstr = _evpn_ip(ip)
-            text = "EVPN MAC/IP rd=%s mac=%s ip=%s vni=%d" % (fmt_rd(rd), fmt_mac(mac), ipstr, fmt_label(label1))
-            out.append(Route(FAM_EVPN, "evpn2|%s|%s|%s" % (fmt_rd(rd), fmt_mac(mac), ipstr), text,
+            name, number = label_of(label1, vni)
+            text = "EVPN MAC/IP rd=%s etag=%d mac=%s ip=%s %s=%d" % (fmt_rd(rd), etag, fmt_mac(mac), ipstr, name, number)
+            out.append(Route(FAM_EVPN, "evpn2|%s|%d|%s|%s" % (fmt_rd(rd), etag, fmt_mac(mac), ipstr), text,
                              {"type": 2, "rd": fmt_rd(rd), "esi": fmt_esi(esi), "eth_tag": etag,
-                              "mac": fmt_mac(mac), "ip": ipstr, "vni": fmt_label(label1),
+                              "mac": fmt_mac(mac), "ip": ipstr, name: number,
                               "mac_len": maclen, "ip_len": iplen}))
         elif rtype == 3:
             rd = v.take(8)
@@ -415,7 +482,7 @@ def decode_evpn(r):
             ip = v.take(iplen // 8) if iplen else b""
             ipstr = _evpn_ip(ip)
             text = "EVPN Ethernet-Segment rd=%s esi=%s ip=%s" % (fmt_rd(rd), fmt_esi(esi), ipstr)
-            out.append(Route(FAM_EVPN, "evpn4|%s|%s" % (fmt_rd(rd), fmt_esi(esi)), text,
+            out.append(Route(FAM_EVPN, "evpn4|%s|%s|%s" % (fmt_rd(rd), fmt_esi(esi), ipstr), text,
                              {"type": 4, "rd": fmt_rd(rd), "esi": fmt_esi(esi), "ip": ipstr}))
         elif rtype == 5:
             rd = v.take(8)
@@ -435,10 +502,11 @@ def decode_evpn(r):
             if plen > addrlen * 8:
                 raise BGPError("EVPN type 5 prefix length %d is too large" % plen)
             prefix = "%s/%d" % (socket.inet_ntop(fam, pfx), plen)
-            text = "EVPN IP-Prefix rd=%s prefix=%s gw=%s vni=%d" % (fmt_rd(rd), prefix, fmt_ip(gw), fmt_label(label))
-            out.append(Route(FAM_EVPN, "evpn5|%s|%s" % (fmt_rd(rd), prefix), text,
+            name, number = label_of(label, vni)
+            text = "EVPN IP-Prefix rd=%s etag=%d prefix=%s gw=%s %s=%d" % (fmt_rd(rd), etag, prefix, fmt_ip(gw), name, number)
+            out.append(Route(FAM_EVPN, "evpn5|%s|%d|%s" % (fmt_rd(rd), etag, prefix), text,
                              {"type": 5, "rd": fmt_rd(rd), "esi": fmt_esi(esi), "eth_tag": etag,
-                              "prefix": prefix, "gateway": fmt_ip(gw), "vni": fmt_label(label)}))
+                              "prefix": prefix, "gateway": fmt_ip(gw), name: number}))
         else:
             out.append(Route(FAM_EVPN, "evpn%d|%d" % (rtype, r.pos), "EVPN route type %d" % rtype,
                              {"type": rtype}))
@@ -477,9 +545,11 @@ def node_key(d):
     return ":".join(parts) or "unknown-node"
 
 
-def decode_linkstate(r):
+def decode_linkstate(r, paths=False):
     out = []
     while r.remaining() > 0:
+        if paths:
+            r.u32()
         ntype = r.u16()
         length = r.u16()
         v = r.sub(length)
@@ -501,6 +571,7 @@ def decode_linkstate(r):
             local = {}
             remote = {}
             lif = rif = ""
+            mt = 0
             while v.remaining() > 0:
                 tlv = v.u16()
                 tl = v.u16()
@@ -509,6 +580,10 @@ def decode_linkstate(r):
                     local = parse_node_descriptors(dv)
                 elif tlv == 257:
                     remote = parse_node_descriptors(dv)
+                elif tlv == 258:    # a link without addresses is told apart by its numbers
+                    lif, rif = lif or "#%d" % dv.u32(), rif or "#%d" % dv.u32()
+                elif tlv == 263:    # the topology, 2 for IPv6 in IS-IS
+                    mt = dv.u16() & 0x0FFF
                 elif tlv == 259:
                     lif = fmt_ip(dv.take(4))
                 elif tlv == 260:
@@ -519,10 +594,10 @@ def decode_linkstate(r):
                     rif = fmt_ip(dv.take(16))
             lk = node_key(local)
             rk = node_key(remote)
-            key = "ls-link|%s|%s|%s|%s" % (lk, rk, lif, rif)
+            key = "ls-link|%s|%s|%s|%s|%d" % (lk, rk, lif, rif, mt)
             out.append(Route(FAM_LS, key, "link %s -> %s" % (lk, rk),
                              {"kind": "link", "local": lk, "remote": rk,
-                              "local_if": lif, "remote_if": rif, "protocol": proto}))
+                              "local_if": lif, "remote_if": rif, "topology": mt, "protocol": proto}))
         elif ntype in (3, 4):
             local = {}
             prefix = ""
@@ -553,17 +628,19 @@ def decode_linkstate(r):
 
 # ------------------------------------------------------------ UPDATE decode
 
-def decode_update(data, as4):
+def decode_update(data, as4, addpath=()):
     """A full BGP UPDATE body. Returns withdraws, announces and attributes.
+    addpath holds the (AFI, SAFI) pairs whose routes carry a path number.
     Raises BGPError on any length problem; the caller counts and continues."""
     r = Reader(data)
+    paths = (AFI_IPV4, SAFI_UNICAST) in addpath
     wlen = r.u16()
     wr = r.sub(wlen)
-    withdraws = [Route(FAM_V4, p, p, {}) for p in read_prefixes(wr, 32, socket.AF_INET)]
+    withdraws = [Route(FAM_V4, p, p, {}) for p in read_prefixes(wr, 32, socket.AF_INET, paths)]
     palen = r.u16()
     pr = r.sub(palen)
-    attrs = parse_path_attrs(pr, as4)
-    announces = [Route(FAM_V4, p, p, {}) for p in read_prefixes(Reader(r.rest()), 32, socket.AF_INET)]
+    attrs = parse_path_attrs(pr, as4, addpath)
+    announces = [Route(FAM_V4, p, p, {}) for p in read_prefixes(Reader(r.rest()), 32, socket.AF_INET, paths)]
     announces += attrs.pop("_announce")
     withdraws += attrs.pop("_withdraw")
     return {"withdraws": withdraws, "announces": announces, "attrs": attrs}
@@ -576,8 +653,7 @@ class Topo(object):
 
     def __init__(self):
         self.nodes = {}
-        self.edges = []
-        self._eset = set()
+        self._edges = {}
         self.source = "netbgp"
 
     def node(self, ident, kind="router"):
@@ -587,14 +663,26 @@ class Topo(object):
         return self.nodes[ident]
 
     def add_edge(self, src, dst, metric, label=""):
-        edge = (clean(src), clean(dst), int(metric), clean(label) if label else "")
-        if edge not in self._eset:
-            self._eset.add(edge)
-            self.edges.append(edge)
+        self._edges[(clean(src), clean(dst), clean(label) if label else "")] = int(metric)
+
+    @property
+    def edges(self):
+        return [(src, dst, metric, label) for (src, dst, label), metric in self._edges.items()]
 
     def to_json(self):
         return {"format": "nettopo-snapshot", "version": 1, "source": self.source,
                 "nodes": self.nodes, "edges": [list(e) for e in sorted(self.edges)]}
+
+
+def node_in(topo, name):
+    """A node of the topology; the shared networks are nodes of their own."""
+    lan = name.startswith("net:") or len(name) == 17 and name[14] == "."
+    node = topo.node(name, "net" if lan else "router")
+    if lan:
+        node["seen"] = True
+        if node["name"] == name:
+            node["name"] = "lan " + name.replace("net:", "")
+    return node
 
 
 # ------------------------------------------------------------- the collector
@@ -632,15 +720,14 @@ class Collector(object):
         self.max_routes = max_routes
         self.routers = {}       # router id -> {name, descr, peers: {peer -> holder}}
         self.sessions = {}      # peer address -> holder (for the speaker)
-        self.events = []
+        self.events = collections.deque(maxlen=MAX_EVENTS_KEPT)
         self.malformed = 0
         self.malformed_reasons = {}
         self.total_routes = 0
         self.dropped = 0
         self.family_counts = {f: 0 for f in FAMILIES}
-        self.stats_by_type = {}
+        self.stats = {}         # (router, peer) -> the newest counters
         self.mirrored = 0
-        self.topo = Topo()
         self.lock = threading.Lock()
 
     # -- events
@@ -667,16 +754,36 @@ class Collector(object):
             self.malformed_reasons[reason] = self.malformed_reasons.get(reason, 0) + 1
 
     # -- holders (a peer under a router, or a session)
-    def _new_holder(self, label):
-        return {"label": label, "state": "idle", "as": None, "routes": {}}
+    def _new_holder(self, label, base=None):
+        """base: the peer itself, when label names one of its route tables."""
+        return {"label": label, "base": base or label, "state": "idle", "as": None, "routes": {}, "addpath": ()}
+
+    def _purge(self, holders):
+        """Forget the routes of these tables; returns how many there were."""
+        gone = 0
+        for holder in holders:
+            for route in list(holder["routes"].values()):
+                gone += self._remove(holder, route)
+        return gone
 
     def router(self, rid):
         with self.lock:
             if rid not in self.routers:
-                self.routers[rid] = {"name": rid, "descr": "", "peers": {}}
+                self.routers[rid] = {"name": rid, "descr": "", "peers": {}, "connected": True}
             return self.routers[rid]
 
+    def router_disconnected(self, rid):
+        """The tables stay as they were at that time, until the router comes back."""
+        rec = self.router(rid)
+        with self.lock:
+            rec["connected"] = False
+        self.emit("router disconnected", "router %s disconnected" % rid, router=rid)
+
     def router_connected(self, rid):
+        with self.lock:     # a router that comes back sends everything again, from another port
+            for old in [r for r, rec in self.routers.items() if not rec["connected"]
+                        and r.rpartition(":")[0] == rid.rpartition(":")[0]]:
+                self._purge(self.routers.pop(old)["peers"].values())
         self.router(rid)
         self.emit("router connected", "router %s connected" % rid, router=rid)
 
@@ -693,18 +800,20 @@ class Collector(object):
     def router_term(self, rid, reason):
         self.emit("router termination", "router %s terminated: %s" % (rid, reason), router=rid, reason=reason)
 
-    def peer_of(self, rid, peer):
+    def peer_of(self, rid, peer, base=None):
         rec = self.router(rid)
         with self.lock:
             if peer not in rec["peers"]:
-                rec["peers"][peer] = self._new_holder(peer)
+                rec["peers"][peer] = self._new_holder(peer, base)
             return rec["peers"][peer]
 
     def peer_up(self, rid, peer, remote_as, local_as, local_addr, info):
         holder = self.peer_of(rid, peer)
         with self.lock:
+            self._purge(h for h in self.routers[rid]["peers"].values() if h["base"] == peer)
             holder["state"] = "up"
             holder["as"] = remote_as
+            holder["addpath"] = info.get("addpath", ())
         self.emit("peer up", "peer %s up (AS %s, via %s)" % (peer, remote_as, local_addr),
                   router=rid, peer=peer, remote_as=remote_as, local_as=local_as, local_address=local_addr)
 
@@ -712,12 +821,13 @@ class Collector(object):
         holder = self.peer_of(rid, peer)
         with self.lock:
             holder["state"] = "down"
-        self.emit("peer down", "peer %s down: %s" % (peer, reason), router=rid, peer=peer, reason=reason)
+            gone = self._purge(h for h in self.routers[rid]["peers"].values() if h["base"] == peer)
+        self.emit("peer down", "peer %s down: %s (%d route(s) gone)" % (peer, reason, gone),
+                  router=rid, peer=peer, reason=reason, routes_removed=gone)
 
     def count_stats(self, rid, peer, pairs):
         with self.lock:
-            for stype, value in pairs:
-                self.stats_by_type[stype] = self.stats_by_type.get(stype, 0) + value
+            self.stats[(rid, peer)] = dict(pairs)
         self.emit("statistics", "peer %s statistics report (%d counter(s))" % (peer, len(pairs)),
                   router=rid, peer=peer, counters={str(k): v for k, v in pairs})
 
@@ -747,6 +857,12 @@ class Collector(object):
             if peer in self.sessions:
                 self.sessions[peer]["state"] = "established"
         self.emit("session established", "session to %s established" % peer, peer=peer)
+
+    def session_closed(self, peer, reason, by_user=False):
+        with self.lock:
+            if peer in self.sessions and not by_user:   # the summary tells how the session stood at the end
+                self.sessions[peer]["state"] = "closed"
+        self.emit("session closed", "session to %s closed: %s" % (peer, reason), peer=peer, reason=reason)
 
     def session_notification(self, peer, code, sub, data=b""):
         with self.lock:
@@ -786,19 +902,35 @@ class Collector(object):
                       peer=who, family=route.family, route=route.text, present=present)
         for route in result["announces"]:
             with self.lock:
+                if route.family == FAM_LS:
+                    route.fields["ls_attr"] = attrs.get("ls_attr", {})
                 action = self._store(holder, route)
-                self._apply_topology(route, attrs)
             self.emit("route announced", "%s announce %s %s" % (who, route.family, route.text),
                       peer=who, family=route.family, route=route.text, action=action,
-                      as_path=attrs.get("as_path"), next_hop=route.fields.get("next_hop") or attrs.get("next_hop"))
+                      as_path=attrs.get("as_path"), next_hop=route.fields.get("next_hop") or attrs.get("next_hop"),
+                      **{k: attrs[k] for k in ("origin", "med", "local_pref", "communities", "large_communities",
+                                               "ext_communities", "aggregator") if k in attrs})
 
-    def _apply_topology(self, route, attrs):
-        if route.family != FAM_LS:
-            return
-        ls = attrs.get("ls_attr", {})
+    def _holders(self):
+        return [h for rec in self.routers.values() for h in rec["peers"].values()] + list(self.sessions.values())
+
+    @property
+    def topo(self):
+        """The network as the link-state routes held now describe it."""
+        topo = Topo()
+        with self.lock:
+            # the basic topology last, so that its metrics count where both are there
+            for route in sorted((r for h in self._holders() for r in h["routes"].values() if r.family == FAM_LS),
+                                key=lambda r: -r.fields.get("topology", 0)):
+                self._apply_topology(topo, route)
+        return topo
+
+    @staticmethod
+    def _apply_topology(topo, route):
+        ls = route.fields["ls_attr"]
         kind = route.fields.get("kind")
         if kind == "node":
-            node = self.topo.node(route.fields["node"])
+            node = node_in(topo, route.fields["node"])
             node["seen"] = True
             if ls.get("node_name"):
                 node["name"] = ls["node_name"]
@@ -806,17 +938,20 @@ class Collector(object):
             if area is not None and str(area) not in node["areas"]:
                 node["areas"].append(str(area))
         elif kind == "link":
-            self.topo.node(route.fields["local"])
-            self.topo.node(route.fields["remote"])
-            self.topo.add_edge(route.fields["local"], route.fields["remote"],
+            node_in(topo, route.fields["local"])
+            node_in(topo, route.fields["remote"])
+            topo.add_edge(route.fields["local"], route.fields["remote"],
                                ls.get("igp_metric", 0), route.fields.get("local_if", ""))
         elif kind == "prefix" and route.fields.get("prefix"):
-            node = self.topo.node(route.fields["local"])
+            node = node_in(topo, route.fields["local"])
             node["prefixes"][route.fields["prefix"]] = ls.get("prefix_metric", 0)
 
     # -- reporting
+    def _peer_count(self):
+        return len({(rid, h["base"]) for rid, rec in self.routers.items() for h in rec["peers"].values()})
+
     def summary_lines(self):
-        peers = sum(len(r["peers"]) for r in self.routers.values())
+        peers = self._peer_count()
         up_peers = sum(1 for r in self.routers.values() for h in r["peers"].values() if h["state"] == "up")
         established = sum(1 for h in self.sessions.values() if h["state"] == "established")
         lines = ["summary: %d router(s), %d peer(s) (%d up), %d session(s) (%d established)"
@@ -832,7 +967,7 @@ class Collector(object):
 
     def summary_json(self):
         return {"routers": len(self.routers),
-                "peers": sum(len(r["peers"]) for r in self.routers.values()),
+                "peers": self._peer_count(),
                 "sessions": len(self.sessions),
                 "established": sum(1 for h in self.sessions.values() if h["state"] == "established"),
                 "routes": {f: self.family_counts.get(f, 0) for f in FAMILIES},
@@ -868,12 +1003,18 @@ def parse_peer_header(data):
     bgpid = r.take(4)
     ts = r.u32()
     r.u32()  # microseconds part of the timestamp
-    is_v6 = bool(flags & 0x80)
+    loc_rib = ptype == 3       # the router's own table (RFC 9069); its flags have other meanings
+    is_v6 = bool(flags & 0x80) and not loc_rib
     addr = fmt_ip(addr_raw if is_v6 else addr_raw[12:16])
-    as4 = not (flags & 0x20)   # the A flag means the legacy 2-byte AS_PATH form
-    post_policy = bool(flags & 0x40)
+    as4 = loc_rib or not (flags & 0x20)   # the A flag means the legacy 2-byte AS_PATH form
+    post_policy = bool(flags & 0x40) and not loc_rib
+    # one peer address can exist in several routing instances, and has a table
+    # before and after the policy, and for what is sent to it (RFC 8671)
+    peer = ("loc-rib" if loc_rib else addr) + (" rd %s" % fmt_rd(rd) if any(rd) else "")
+    table = peer + (" sent" if flags & 0x10 and not loc_rib else "") + (" post-policy" if post_policy else "")
     return {"type": ptype, "flags": flags, "rd": fmt_rd(rd), "addr": addr, "as": asn,
-            "bgp_id": fmt_ip(bgpid), "ts": ts, "as4": as4, "post_policy": post_policy}, r.rest()
+            "bgp_id": fmt_ip(bgpid), "ts": ts, "as4": as4, "post_policy": post_policy,
+            "v6": is_v6, "peer": peer, "table": table}, r.rest()
 
 
 def parse_bmp_tlvs(data):
@@ -893,12 +1034,16 @@ def parse_open(body):
     hold = r.u16()
     bgpid = r.take(4)
     optlen = r.u8()
+    wide = optlen == 255 and r.remaining() and r.b[r.pos] == 255    # RFC 9072: longer than 255 bytes
+    if wide:
+        r.u8()
+        optlen = r.u16()
     opt = r.sub(optlen)
     info = {"version": ver, "asn": asn, "hold": hold, "bgp_id": fmt_ip(bgpid),
-            "as4": False, "as4_num": None, "caps": []}
+            "as4": False, "as4_num": None, "caps": [], "paths": {}}
     while opt.remaining() > 0:
         ptype = opt.u8()
-        plen = opt.u8()
+        plen = opt.u16() if wide else opt.u8()
         pv = opt.sub(plen)
         if ptype == 2:
             while pv.remaining() > 0:
@@ -909,6 +1054,10 @@ def parse_open(body):
                 if code == 65 and clen >= 4:
                     info["as4"] = True
                     info["as4_num"] = cv.u32()
+                elif code == 69:
+                    while cv.remaining() >= 4:
+                        family = (cv.u16(), cv.u8())
+                        info["paths"][family] = cv.u8()     # 1 can receive, 2 can send, 3 both
     info["remote_as"] = info["as4_num"] if info["as4_num"] is not None else asn
     return info
 
@@ -935,14 +1084,15 @@ def handle_bmp_body(collector, rid, mtype, body):
         ph, rest = parse_peer_header(body)
         r = Reader(rest)
         local_raw = r.take(16)
-        local_port = r.u16()
-        r.u16()  # remote port
-        local_addr = fmt_ip(local_raw if ph["post_policy"] else local_raw[12:16]) if any(local_raw) else fmt_ip(local_raw[12:16])
+        r.take(4)  # the two ports
+        local_addr = fmt_ip(local_raw if ph["v6"] else local_raw[12:16])
         sent = read_bgp_message(r)
         recv = read_bgp_message(r)
         info = parse_open(recv[19:]) if recv else {"remote_as": ph["as"]}
-        parse_open(sent[19:]) if sent else None
-        collector.peer_up(rid, ph["addr"], info.get("remote_as", ph["as"]), ph["as"], local_addr, info)
+        own = parse_open(sent[19:]) if sent else {}
+        info["addpath"] = tuple(f for f, can in own.get("paths", {}).items()
+                                if can & 1 and info.get("paths", {}).get(f, 0) & 2)
+        collector.peer_up(rid, ph["peer"], info["remote_as"], own.get("remote_as"), local_addr, info)
     elif mtype == 2:                  # Peer Down
         ph, rest = parse_peer_header(body)
         r = Reader(rest)
@@ -954,12 +1104,16 @@ def handle_bmp_body(collector, rid, mtype, body):
                 reason = "%s: %s" % (reason, notify_name(msg[19], msg[20]))
         elif code == 2 and r.remaining() >= 2:
             reason = "%s (FSM event %d)" % (reason, r.u16())
-        collector.peer_down(rid, ph["addr"], reason)
+        collector.peer_down(rid, ph["peer"], reason)
     elif mtype == 0:                  # Route Monitoring
         ph, rest = parse_peer_header(body)
-        result = decode_update(rest, ph["as4"])
-        who = "%s via %s" % (ph["addr"], rid)
-        holder = collector.peer_of(rid, ph["addr"])
+        message = read_bgp_message(Reader(rest))
+        if len(message) < 19 or message[18] != 2:
+            raise BGPError("route monitoring without a BGP UPDATE")
+        base = collector.peer_of(rid, ph["peer"])
+        result = decode_update(message[19:], ph["as4"], base["addpath"])
+        who = "%s via %s" % (ph["table"], rid)
+        holder = collector.peer_of(rid, ph["table"], ph["peer"])
         collector.apply_update(who, holder, result)
     elif mtype == 1:                  # Statistics Report
         ph, rest = parse_peer_header(body)
@@ -972,10 +1126,10 @@ def handle_bmp_body(collector, rid, mtype, body):
             value = r.sub(slen)
             num = int.from_bytes(value.rest(), "big") if slen else 0
             pairs.append((stype, num))
-        collector.count_stats(rid, ph["addr"], pairs)
+        collector.count_stats(rid, ph["peer"], pairs)
     elif mtype == 6:                  # Route Mirroring
         ph, _rest = parse_peer_header(body)
-        collector.count_mirror(rid, ph["addr"])
+        collector.count_mirror(rid, ph["peer"])
     else:
         raise BGPError("unknown BMP message type %d" % mtype)
 
@@ -1016,11 +1170,12 @@ def handle_router(collector, conn, addr, deadline=None, stop_event=None):
                 break
             buf += chunk
             while len(buf) >= 6:
+                if buf[0] != BMP_VERSION:
+                    collector.note_malformed("BMP version %d is not supported" % buf[0])
+                    return
                 length = int.from_bytes(buf[1:5], "big")
                 if length < 6 or length > MAX_BMP:
                     collector.note_malformed("BMP message length %d is out of range" % length)
-                    buf = b""
-                    conn.close()
                     return
                 if len(buf) < length:
                     break
@@ -1032,6 +1187,7 @@ def handle_router(collector, conn, addr, deadline=None, stop_event=None):
                     collector.note_malformed(str(exc))
     finally:
         conn.close()
+        collector.router_disconnected(rid)
 
 
 def serve_bmp(collector, lsock, out, stop_event=None, deadline=None, once=False):
@@ -1081,102 +1237,133 @@ def build_keepalive():
     return BGP_MARKER + struct.pack("!HB", 19, 4)
 
 
+def build_notification(code, sub):
+    return BGP_MARKER + struct.pack("!HBBB", 21, 3, code, sub)
+
+
+def wait_for_router(peer, port, stop_event, deadline, ls=None):
+    """Listen on the address this machine uses towards the router and return
+    the connection from it. Connections from anywhere else are closed."""
+    own = ls is None
+    family, _t, _p, _n, target = socket.getaddrinfo(peer, port, type=socket.SOCK_STREAM)[0]
+    if own:
+        with socket.socket(family, socket.SOCK_DGRAM) as probe:
+            probe.connect(target)           # sends nothing; it only picks the local address
+            local = probe.getsockname()
+        ls = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if own:
+            if os.name != "nt":     # on Windows this would let a second program share the port
+                ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            ls.bind((local[0], port) + tuple(local[2:]))
+            ls.listen(1)
+        ls.settimeout(0.5)
+        want = ipaddress.ip_address(target[0].split("%")[0])
+        while not (stop_event is not None and stop_event.is_set()) and not (deadline is not None and time.time() > deadline):
+            try:
+                conn, addr = ls.accept()
+            except socket.timeout:
+                continue  # silent-ok: an accept timeout is the poll tick; the loop re-checks stop and deadline
+            if ipaddress.ip_address(addr[0].split("%")[0]) == want:
+                return conn
+            conn.close()
+        return None
+    finally:
+        if own:
+            ls.close()
+
+
 def run_speaker(collector, peer, port, local_as, remote_as, rid_bytes, passive, hold, out,
                 stop_event=None, deadline=None, listen_sock=None, connect_timeout=5.0):
     collector.start_session(peer, local_as, remote_as)
-    own_listen = False
     try:
         if passive:
-            ls = listen_sock
-            if ls is None:
-                ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                ls.bind((peer, port))
-                ls.listen(1)
-                own_listen = True
-            ls.settimeout(connect_timeout)
-            conn, _addr = ls.accept()
-            if own_listen:
-                ls.close()
+            conn = wait_for_router(peer, port, stop_event, deadline, listen_sock)
+            if conn is None:
+                collector.session_closed(peer, "the router did not connect")
+                return
         else:
             conn = socket.create_connection((peer, port), timeout=connect_timeout)
     except OSError as exc:
         raise BGPError("cannot reach %s:%d: %s" % (peer, port, exc.strerror or exc))
 
-    conn.sendall(build_open(local_as, hold, rid_bytes))
-    conn.sendall(build_keepalive())
     as4 = True
-    established = False
+    opened = established = False
     interval = max(1, hold // 3) if hold else 0
-    last_ka = time.time()
+    last_ka = heard = time.time()
+    silence = 240       # until the OPEN arrives; then the smaller of both hold times (RFC 4271)
     buf = b""
+    why, say = "", (6, 0)       # the reason for the end, and the notification to send: 6 is Cease
     try:
-        while True:
-            if stop_event is not None and stop_event.is_set():
+        conn.sendall(build_open(local_as, hold, rid_bytes))
+        conn.sendall(build_keepalive())
+        while not why:
+            now = time.time()
+            if (stop_event is not None and stop_event.is_set()) or (deadline is not None and now > deadline):
+                why = "stopped here"
                 break
-            if deadline is not None and time.time() > deadline:
+            if silence and now - heard > silence:
+                why, say = "nothing heard for %d s (hold time)" % silence, (4, 0)
                 break
-            if interval and time.time() - last_ka >= interval:
-                try:
-                    conn.sendall(build_keepalive())
-                except OSError:
-                    break  # silent-ok: the session is gone if a keepalive cannot be sent; end the loop
-                last_ka = time.time()
-            try:
-                ready, _w, _e = select.select([conn], [], [], 0.5)
-            except (OSError, ValueError):
-                break  # silent-ok: the socket is closed or invalid; end the loop and report the summary
-            if not ready:
-                continue  # silent-ok: no data within the poll window; loop to re-check keepalive, stop and deadline
-            try:
-                chunk = conn.recv(65536)
-            except socket.timeout:
-                continue  # silent-ok: a receive timeout is the poll tick; the loop re-checks stop and deadline
-            except OSError:
-                break  # silent-ok: a socket error means the session ended; end the loop
+            if interval and now - last_ka >= interval:
+                conn.sendall(build_keepalive())
+                last_ka = now
+            if not select.select([conn], [], [], 0.5)[0]:
+                continue
+            chunk = conn.recv(65536)
             if not chunk:
+                why, say = "the router ended the connection", None
                 break
+            heard = time.time()
             buf += chunk
-            stop = False
-            while len(buf) >= 19:
+            while len(buf) >= 19 and not why:
                 length = int.from_bytes(buf[16:18], "big")
                 if length < 19 or length > MAX_BGP:
                     collector.note_malformed("BGP message length %d is out of range" % length)
-                    buf = b""
-                    stop = True
+                    why, say = "a message of %d bytes" % length, (1, 2)
                     break
                 if len(buf) < length:
                     break
-                message = buf[:length]
+                mtype, body = buf[18], buf[19:length]
                 buf = buf[length:]
-                mtype = message[18]
-                body = message[19:]
                 try:
                     if mtype == 1:
                         info = parse_open(body)
                         as4 = info["as4"]
                         collector.session_open(peer, info)
+                        opened = True
+                        if info["remote_as"] != remote_as:
+                            why, say = "the router is in AS %d, not in AS %d" % (info["remote_as"], remote_as), (2, 2)
+                        elif info["hold"] in (1, 2):
+                            why, say = "a hold time of %d s is not allowed" % info["hold"], (2, 6)
+                        silence = min(hold, info["hold"])
+                        interval = max(1, silence // 3) if silence else 0
                     elif mtype == 4:
-                        if not established:
+                        if opened and not established:
                             established = True
                             collector.session_established(peer)
                     elif mtype == 2:
                         collector.apply_update("session %s" % peer, collector.sessions[peer],
                                                decode_update(body, as4))
                     elif mtype == 3:
-                        code = body[0] if len(body) >= 1 else 0
-                        sub = body[1] if len(body) >= 2 else 0
-                        collector.session_notification(peer, code, sub, body[2:])
-                        stop = True
-                        break
-                    elif mtype == 5:
-                        pass  # ROUTE-REFRESH: nothing is stored, this tool never sends routes
+                        collector.session_notification(peer, *(tuple(body[:2]) + (0, 0))[:2])
+                        say = None
+                        return
+                    # ROUTE-REFRESH (5): nothing is stored, this tool never sends routes
                 except BGPError as exc:
                     collector.note_malformed(str(exc))
-            if stop:
-                break
+    except (OSError, ValueError) as exc:
+        why, say = "the connection broke: %s" % exc, None
+    except KeyboardInterrupt:
+        why = "stopped here"
+        raise
     finally:
+        if say is not None:
+            with contextlib.suppress(OSError):  # silent-ok: a last word to a router that may be gone already
+                conn.sendall(build_notification(*say))
         conn.close()
+        if why:
+            collector.session_closed(peer, why, by_user=why == "stopped here")
 
 
 # ------------------------------------------------------------------ writing
@@ -1210,7 +1397,6 @@ def report(collector, args):
         for line in collector.route_lines():
             print(line, file=collector.out)
     if args.topology:
-        collector.topo.source = "netbgp"
         write_new(args.topology, json.dumps(collector.topo.to_json(), indent=1, sort_keys=True) + "\n")
         print("topology written to %s" % args.topology, file=collector.out)
 
@@ -1416,13 +1602,14 @@ def selftest():
     evpn2 = bytes([2, len(e2_val)]) + e2_val
     e5_val = rd + esi + struct.pack("!I", 0) + bytes([24]) + aton("203.0.113.0") + aton("192.0.2.254") + b"\x00\x02\x00"
     evpn5 = bytes([5, len(e5_val)]) + e5_val
-    mp_evpn = attr(0x80, 14, struct.pack("!HBB", AFI_L2VPN, SAFI_EVPN, 4) + aton("192.0.2.9") + b"\x00" + evpn2 + evpn5)
+    mp_evpn = attr(0x80, 14, struct.pack("!HBB", AFI_L2VPN, SAFI_EVPN, 4) + aton("192.0.2.9") + b"\x00" + evpn2 + evpn5) \
+        + attr(0xC0, 16, bytes.fromhex("030c000000000008"))
     rev = decode_update(update(attrs=mp_evpn)[19:], True)
     texts = [r.text for r in rev["announces"]]
     check("evpn type 2", any("MAC/IP" in t and "00:11:22:33:44:55" in t and "192.0.2.5" in t for t in texts), repr(texts))
     check("evpn type 5", any("IP-Prefix" in t and "203.0.113.0/24" in t and "192.0.2.254" in t for t in texts), repr(texts))
     e5fields = [r.fields for r in rev["announces"] if r.fields.get("type") == 5][0]
-    check("evpn type 5 fields", e5fields["prefix"] == "203.0.113.0/24" and e5fields["vni"] == 32, repr(e5fields))
+    check("evpn type 5 fields", e5fields["prefix"] == "203.0.113.0/24" and e5fields["vni"] == 512 and "label" not in e5fields, repr(e5fields))
     # type 1, 3 and 4 decode without error
     e1 = bytes([1]) + bytes([25]) + rd + esi + struct.pack("!I", 0) + b"\x00\x00\x00"
     e3 = bytes([3]) + bytes([8 + 4 + 1 + 4]) + rd + struct.pack("!I", 0) + bytes([32]) + aton("192.0.2.5")
@@ -1511,18 +1698,17 @@ def selftest():
     stream += bmp(4, tlv16(1, b"an example router") + tlv16(2, b"edge1"))
     stream += bmp(3, peer_hdr() + (b"\x00" * 12 + aton("192.0.2.2")) + struct.pack("!HH", 179, 50000)
                   + bmp_open(64496) + bmp_open(64497))
-    stream += bmp(0, peer_hdr() + update(attrs=ipv4_attrs, nlri=pfx(24, aton("192.0.2.0")[:3]))[19:])
-    stream += bmp(0, peer_hdr() + update(attrs=mp_v6)[19:])
-    stream += bmp(0, peer_hdr() + update(attrs=mp_evpn)[19:])
-    stream += bmp(0, peer_hdr() + update(attrs=mp_ls(ls_node_nlri("192.0.2.1")) + ls_attr_nameA)[19:])
-    stream += bmp(0, peer_hdr() + update(attrs=mp_ls(ls_node_nlri("192.0.2.2")) + ls_attr_nameB)[19:])
+    stream += bmp(0, peer_hdr() + update(attrs=ipv4_attrs, nlri=pfx(24, aton("192.0.2.0")[:3])))
+    stream += bmp(0, peer_hdr() + update(attrs=mp_v6))
+    stream += bmp(0, peer_hdr() + update(attrs=mp_evpn))
+    stream += bmp(0, peer_hdr() + update(attrs=mp_ls(ls_node_nlri("192.0.2.1")) + ls_attr_nameA))
+    stream += bmp(0, peer_hdr() + update(attrs=mp_ls(ls_node_nlri("192.0.2.2")) + ls_attr_nameB))
     stream += bmp(0, peer_hdr() + update(attrs=mp_ls(ls_link_nlri("192.0.2.1", "192.0.2.2", "203.0.113.1", "203.0.113.2"))
-                                         + ls_attr_metric)[19:])
-    stream += bmp(0, peer_hdr() + update(attrs=mp_ls(ls_prefix_nlri("192.0.2.1", "198.51.100.0", 24)) + ls_attr_pmetric)[19:])
+                                         + ls_attr_metric))
+    stream += bmp(0, peer_hdr() + update(attrs=mp_ls(ls_prefix_nlri("192.0.2.1", "198.51.100.0", 24)) + ls_attr_pmetric))
     stream += bmp(1, peer_hdr() + struct.pack("!I", 1) + struct.pack("!HH", 0, 4) + struct.pack("!I", 3))
     stream += bmp(6, peer_hdr() + tlv16(0, b"mirror"))
-    stream += bmp(0, peer_hdr() + update(withdrawn=pfx(24, aton("192.0.2.0")[:3]))[19:])
-    stream += bmp(2, peer_hdr() + bytes([3]) + bgp(3, bytes([6, 2])))
+    stream += bmp(0, peer_hdr() + update(withdrawn=pfx(24, aton("192.0.2.0")[:3])))
     client.sendall(stream)
     time.sleep(0.6)
     client.close()
@@ -1543,8 +1729,6 @@ def selftest():
                                           for e in collector.events))
     check("bmp withdrew ipv4", any(e["event"] == "route withdrawn" and e.get("route") == "192.0.2.0/24"
                                    and e.get("present") for e in collector.events))
-    check("bmp peer down", any(e["event"] == "peer down" and "Administrative Shutdown" in e.get("reason", "")
-                               for e in collector.events), repr([e for e in collector.events if e["event"] == "peer down"]))
     check("bmp statistics", any(e["event"] == "statistics" for e in collector.events))
     check("bmp mirroring", any(e["event"] == "route mirroring" for e in collector.events))
     termc = Collector(io.StringIO(), False, None, 10)
@@ -1572,6 +1756,80 @@ def selftest():
           "%d vs %d" % (len(ev_lines), len(collector.events)))
 
     # --- a fake BGP peer; the tool speaks, we parse its OPEN and KEEPALIVE ---
+    # a peer that goes down takes its routes and its part of the network along
+    collector.events_fh = None
+    first = list(collector.routers)[0]
+    handle_bmp_body(collector, first, 2, peer_hdr() + bytes([3]) + bgp(3, bytes([6, 2])))
+    check("bmp peer down", any(e["event"] == "peer down" and "Administrative Shutdown" in e.get("reason", "")
+                               for e in collector.events), repr([e for e in collector.events if e["event"] == "peer down"]))
+    check("bmp peer down removes its routes", collector.total_routes == 0 and not collector.topo.nodes
+          and collector.events[-1]["routes_removed"] == 7, repr(collector.events[-1]))
+
+    # --- route tables of one peer are kept apart; a router that comes back starts anew ---
+    sep = Collector(io.StringIO(), False, None, 1000)
+
+    def feed(mtype, flags, data, router="192.0.2.7:1000", **kw):
+        handle_bmp_body(sep, router, mtype, peer_hdr(flags, **kw) + data)
+
+    def tables(router="192.0.2.7:1000"):
+        return {p: sorted(h["routes"]) for p, h in sep.routers[router]["peers"].items() if h["routes"]}
+
+    one = update(attrs=ipv4_attrs, nlri=pfx(8, b"\x0a"))
+    for fl in (0, 0x40, 0x10):
+        feed(0, fl, one)
+    feed(0, 0x40, update(withdrawn=pfx(8, b"\x0a")))
+    check("before and after the policy are two tables", tables() == {"192.0.2.1": ["10.0.0.0/8"], "192.0.2.1 sent": ["10.0.0.0/8"]}
+          and sep.summary_json()["peers"] == 1, repr(tables()))
+    sep.router_disconnected("192.0.2.7:1000")
+    check("routes stay when the router's connection ends", sep.total_routes == 2)
+    sep.router_connected("192.0.2.7:1001")
+    check("and go when it comes back", sep.total_routes == 0 and list(sep.routers) == ["192.0.2.7:1001"])
+
+    # --- ADD-PATH: both OPENs of the peer decide whether a path number is there ---
+    def open_with(asn, can):
+        caps = bytes([65, 4]) + struct.pack("!I", asn) + bytes([69, 4]) + struct.pack("!HBB", 1, 1, can)
+        return bgp(1, struct.pack("!BHH", 4, asn, 90) + aton("192.0.2.1") + bytes([len(caps) + 2, 2, len(caps)]) + caps)
+
+    for sent, received, want in ((1, 2, ["10.0.0.0/8 path 7", "10.0.0.0/8 path 8"]), (3, 3, ["10.0.0.0/8 path 7", "10.0.0.0/8 path 8"]), (2, 1, None)):
+        feed(3, 0, b"\x00" * 16 + bytes(4) + open_with(64496, sent) + open_with(64497, received), "192.0.2.7:1001")
+        body = update(attrs=ipv4_attrs, nlri=b"".join(struct.pack("!I", n) + pfx(8, b"\x0a") for n in (7, 8)))
+        feed(0, 0, body if want else one, "192.0.2.7:1001")
+        check("add-path %d/%d" % (sent, received), tables("192.0.2.7:1001") == {"192.0.2.1": want or ["10.0.0.0/8"]}, repr(tables("192.0.2.7:1001")))
+    up = [e for e in sep.events if e["event"] == "peer up"][-1]
+    check("peer up names both systems", (up["local_as"], up["remote_as"]) == (64496, 64497), repr(up))
+    big = bytes([255, 255]) + struct.pack("!H", 9) + bytes([2]) + struct.pack("!H", 6) + bytes([65, 4]) + struct.pack("!I", 70000)
+    check("an OPEN with the long form of the options", parse_open(struct.pack("!BHH", 4, 23456, 90) + aton("192.0.2.1") + big)["remote_as"] == 70000)
+
+    # --- attributes from routers with 2-byte numbers, and the aggregator ---
+    old = decode_update(update(attrs=as_path2([65001, 23456, 23456]) + attr(0xC0, 7, struct.pack("!H", 65001) + aton("192.0.2.8"))
+                               + attr(0xC0, 17, bytes([2, 2]) + struct.pack("!II", 70000, 70001)))[19:], False)["attrs"]
+    check("AS4_PATH completes the path", old["as_path"] == "65001 70000 70001" and old["as_path_segments"] == [[2, [65001, 70000, 70001]]]
+          and old["aggregator"] == "65001 192.0.2.8", repr(old))
+    confed = attr(0x40, 2, bytes([3, 1]) + struct.pack("!I", 65010) + bytes([2, 1]) + struct.pack("!I", 64499))
+    check("a confederation in brackets", decode_update(update(attrs=confed)[19:], True)["attrs"]["as_path"] == "(65010) 64499")
+    mp4 = attr(0x80, 14, struct.pack("!HBB", 1, 1, 16) + a6ton("2001:db8::9") + b"\x00" + pfx(8, b"\x0a"))
+    check("an ipv4 route with an ipv6 next hop", decode_update(update(attrs=mp4)[19:], True)["announces"][0].fields["next_hop"] == "2001:db8::9")
+    plain = decode_update(update(attrs=attr(0x80, 14, struct.pack("!HBB", AFI_L2VPN, SAFI_EVPN, 4) + aton("192.0.2.9") + b"\x00" + evpn2))[19:], True)
+    check("without vxlan the field is an mpls label", plain["announces"][0].fields.get("label") == 16
+          and plain["announces"][0].fields["next_hop"] == "192.0.2.9", repr(plain["announces"][0].fields))
+
+    # --- the learned network follows changes and withdrawals ---
+    net = Collector(io.StringIO(), False, None, 1000)
+    hold_ls = net.peer_of("r", "p")
+    link = ls_link_nlri("192.0.2.1", "192.0.2.2", "203.0.113.1", "203.0.113.2")
+    for metric in (10, 20):
+        net.apply_update("p", hold_ls, decode_update(update(attrs=mp_ls(link) + attr(0x80, 29, tlv16(1095, bytes([metric]))))[19:], True))
+    check("a new metric replaces the old one", net.topo.edges == [("192.0.2.1", "192.0.2.2", 20, "203.0.113.1")], repr(net.topo.edges))
+    net.apply_update("p", hold_ls, decode_update(update(attrs=attr(0x80, 15, struct.pack("!HB", AFI_LS, SAFI_LS) + link))[19:], True))
+    check("a withdrawn link is gone", net.topo.edges == [])
+    lan = bytes([3]) + bytes(8) + tlv16(256, tlv16(515, aton("192.0.2.1"))) + tlv16(257, tlv16(515, aton("192.0.2.2") + aton("203.0.113.2")))
+    for number in (1, 2):
+        v = lan + tlv16(258, struct.pack("!II", number, 0))
+        net.apply_update("p", hold_ls, decode_update(update(attrs=mp_ls(struct.pack("!HH", 2, len(v)) + v) + ls_attr_metric)[19:], True))
+    check("links without addresses, and a shared network", sorted(net.topo.edges) == [
+        ("192.0.2.1", "net:203.0.113.2", 10, "#1"), ("192.0.2.1", "net:203.0.113.2", 10, "#2")]
+          and net.topo.nodes["net:203.0.113.2"]["kind"] == "net", repr((net.topo.edges, net.topo.nodes)))
+
     def parse_tool_open(body):
         rr = Reader(body)
         ver = rr.u8()
@@ -1684,7 +1942,7 @@ def selftest():
 
     bmp_samples = [(4, tlv16(2, b"edge1")), (3, peer_hdr() + (b"\x00" * 16) + struct.pack("!HH", 0, 0)
                                             + bmp_open(64496) + bmp_open(64497)),
-                   (0, peer_hdr() + update(attrs=ipv4_attrs)[19:]), (2, peer_hdr() + bytes([4])),
+                   (0, peer_hdr() + update(attrs=ipv4_attrs)), (2, peer_hdr() + bytes([4])),
                    (1, peer_hdr() + struct.pack("!I", 1) + struct.pack("!HH", 0, 4) + b"\x00\x00\x00\x01"),
                    (5, tlv16(1, b"\x00\x02")), (6, peer_hdr())]
     sink = Collector(io.StringIO(), False, None, 1000)
@@ -1768,6 +2026,51 @@ def selftest():
     code, o, e = run_cli("--bmp-listen", "127.0.0.1:0", "--duration", "0.2", "--json")
     check("--json summary", code == 0 and json.loads(o.splitlines()[-1]).get("routers") == 0, o)
 
+    # --- the router is in another AS, falls silent, or ends the connection ---
+    def session_with(remote_as, router_hold, act, passive=False):
+        seen, c = [], Collector(io.StringIO(), False, None, 100)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+
+        def router():
+            conn = srv.accept()[0]
+            conn.settimeout(6)
+            conn.sendall(bgp(1, struct.pack("!BHH", 4, 64500, router_hold) + aton("192.0.2.1") + bytes([0])) + build_keepalive())
+            data, start = b"", time.time()
+            if act == "close":
+                time.sleep(0.3)
+                conn.close()
+                return
+            try:
+                while True:
+                    more = conn.recv(4096)
+                    if not more:
+                        break
+                    data += more
+                    while len(data) >= 19 and len(data) >= int.from_bytes(data[16:18], "big"):
+                        n = int.from_bytes(data[16:18], "big")
+                        seen.append((data[18], data[19:n] if data[18] == 3 else b"", time.time() - start))
+                        data = data[n:]
+            except OSError as exc:
+                seen.append((0, str(exc), 0))
+            conn.close()
+        t = threading.Thread(target=router, daemon=True)
+        t.start()
+        run_speaker(c, "127.0.0.1", srv.getsockname()[1], 64496, remote_as, aton("192.0.2.100"), False, 90, None, deadline=time.time() + 6)
+        t.join(timeout=7)
+        srv.close()
+        return seen, c
+
+    seen, c = session_with(64511, 90, "wait")
+    check("a router in the wrong AS is refused", [x[:2] for x in seen if x[0] == 3] == [(3, bytes([2, 2]))]
+          and "not in AS 64511" in c.events[-1].get("reason", ""), repr((seen, c.events[-1])))
+    seen, c = session_with(64500, 3, "wait")
+    check("the smaller hold time counts", len([x for x in seen if x[0] == 4]) >= 3 and [x[:2] for x in seen if x[0] == 3] == [(3, bytes([4, 0]))]
+          and "hold time" in c.events[-1].get("reason", ""), repr((seen, c.events[-1])))
+    seen, c = session_with(64500, 90, "close")
+    check("an ended connection is reported", c.events[-1]["event"] == "session closed" and c.summary_json()["established"] == 0, repr(c.events[-1]))
+
     # --- passive speaker: the tool listens, a fake peer connects ---
     pls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     pls.bind(("127.0.0.1", 0))
@@ -1811,6 +2114,23 @@ def selftest():
     pt.start()
     run_speaker(collector3, "127.0.0.1", pport, 64496, 64500, aton("192.0.2.100"), True, 90, out3,
                 deadline=time.time() + 8, listen_sock=pls)
+    free = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    free.bind(("127.0.0.1", 0))
+    free_port = free.getsockname()[1]
+    free.close()
+    got = []
+    w = threading.Thread(target=lambda: got.append(wait_for_router("127.0.0.1", free_port, None, time.time() + 5)), daemon=True)
+    w.start()
+    for _ in range(40):
+        try:
+            caller = socket.create_connection(("127.0.0.1", free_port), timeout=1)
+            break
+        except OSError:
+            time.sleep(0.05)  # silent-ok: the listener is not up yet; the check below fails if it never is
+    w.join(timeout=6)
+    check("it opens its own listener and returns the connection", got and got[0] is not None, repr(got))
+    for item in (caller, got[0]):
+        item.close()
     pt.join(timeout=5)
     pls.close()
     check("passive speaker established", any(e["event"] == "session established" for e in collector3.events)

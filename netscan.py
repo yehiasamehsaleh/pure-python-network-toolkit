@@ -8,7 +8,7 @@ A target is one or more of:
   ADDRESS            a single IPv4 or IPv6 address (192.0.2.10, 2001:db8::1)
   CIDR               a block (192.0.2.0/24); the usable host addresses are used
   RANGE              a-b, either full (192.0.2.1-192.0.2.20) or the last part
-                     only (192.0.2.1-20)
+                     only (192.0.2.1-20; for IPv6 in hexadecimal, 2001:db8::1-1f)
 
 What it does:
   host discovery     a ping sweep through the system ping program, a TCP-connect
@@ -101,7 +101,7 @@ TOP_PORTS = [
 PORT_NAMES = dict(TOP_PORTS)
 PORT_NAMES.update({123: "ntp", 161: "snmp"})  # the UDP service ports named for the udp mode
 
-RE_PING_MS = re.compile(r"time[=<]\s*(\d+(?:[.,]\d+)?)", re.I)
+RE_PING_MS = re.compile(r"[=<]\s*(\d+(?:[.,]\d+)?)\s*ms", re.I)  # the word in front is in the language of the system
 RE_MAC_DASH = re.compile(r"^[0-9A-Fa-f]{2}(-[0-9A-Fa-f]{2}){5}$")
 RE_MAC_COLON = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
 
@@ -190,9 +190,10 @@ def expand_spec(spec):
             start = ipaddress.ip_address(low)
             if is_ip(high):
                 end = ipaddress.ip_address(high)
-            elif high.isdigit():
-                end = ipaddress.ip_address(int(start) - (int(start) & 0xFF) + int(high)) if start.version == 4 \
-                    else ipaddress.ip_address(int(start) - (int(start) & 0xFF) + int(high))
+            elif start.version == 4 and high.isdecimal() and int(high) <= 255:
+                end = ipaddress.ip_address(int(start) - (int(start) & 0xFF) + int(high))
+            elif start.version == 6 and re.match(r"[0-9A-Fa-f]{1,4}\Z", high):
+                end = ipaddress.ip_address(int(start) - (int(start) & 0xFFFF) + int(high, 16))
             else:
                 raise ValueError("range end %r is not a number or address" % high)
         except ValueError as exc:
@@ -260,7 +261,7 @@ def parse_ports(spec):
             raise ScanError("the port list has an empty item", code=2)
         if "-" in part:
             low, _sep, high = part.partition("-")
-            if not (low.strip().isdigit() and high.strip().isdigit()):
+            if not (low.strip().isdecimal() and high.strip().isdecimal()):
                 raise ScanError("%r is not a port range" % part, code=2)
             a, b = int(low), int(high)
             if a > b:
@@ -270,7 +271,7 @@ def parse_ports(spec):
                     raise ScanError("port %d is outside 1 to 65535" % p, code=2)
                 ports.add(p)
         else:
-            if not part.isdigit():
+            if not part.isdecimal():
                 raise ScanError("%r is not a port number" % part, code=2)
             p = int(part)
             if not 1 <= p <= 65535:
@@ -326,7 +327,8 @@ def run_program(cmd, timeout=10):
 
 def parse_neighbours(text, windows):
     """Lines of the neighbour table to {address: mac}. Unmatched lines are left
-    out on purpose: the table also holds headers and incomplete entries."""
+    out on purpose: the table also holds headers and incomplete entries.
+    Group addresses such as the broadcast belong to no single host."""
     table = {}
     for line in text.splitlines():
         cols = line.split()
@@ -341,7 +343,7 @@ def parse_neighbours(text, windows):
                 mac = cols[cols.index("lladdr") + 1]
                 if RE_MAC_COLON.match(mac):
                     table[address] = mac.lower()
-    return table
+    return {a: mac for a, mac in table.items() if not int(mac[:2], 16) & 1 and mac != "00:00:00:00:00:00"}
 
 
 def neighbour_table():
@@ -361,7 +363,7 @@ def default_gateway():
         if os.name == "nt":
             text = run_program(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                                 "Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | "
-                                "Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop"])
+                                "Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1 -ExpandProperty NextHop"])
             lines = [x.strip() for x in text.splitlines() if x.strip()]
             gw = lines[0] if lines else ""
         else:
@@ -391,16 +393,13 @@ def local_address(target):
         sock.close()
 
 
-def reverse_name(address, timeout):
-    """The reverse DNS name of an address, cleaned, or "" when there is none."""
-    previous = socket.getdefaulttimeout()
-    socket.setdefaulttimeout(timeout)
+def reverse_name(address):
+    """The reverse DNS name of an address, cleaned, or "" when there is none.
+    How long this takes is up to the resolver of the system."""
     try:
         return clean(socket.gethostbyaddr(address)[0])
-    except (socket.herror, socket.gaierror, OSError):
+    except (OSError, UnicodeError):
         return ""  # silent-ok: a missing reverse name is a normal result, reported as empty
-    finally:
-        socket.setdefaulttimeout(previous)
 
 
 # ----------------------------------------------------------------- host probes
@@ -414,7 +413,9 @@ def ping_once(address, timeout):
     if os.name == "nt":
         cmd = ["ping", "-n", "1", "-w", str(int(timeout * 1000)), address]
     else:
-        cmd = ["ping", "-n", "-c", "1", "-W", str(max(1, int(round(timeout)))), address]
+        # the wait is in seconds on Linux and in milliseconds on macOS
+        wait = int(timeout * 1000) if sys.platform == "darwin" else max(1, int(round(timeout)))
+        cmd = ["ping", "-n", "-c", "1", "-W", str(wait), address]
     began = time.perf_counter()
     try:
         done = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
@@ -434,7 +435,8 @@ def ping_once(address, timeout):
 
 def tcp_discover(address, ports, timeout, rate):
     """(round-trip ms, "tcp") when a common port answers with a handshake or a
-    refusal, else (None, None). Both answers prove the host is present."""
+    refusal, else (None, None). Both answers prove the host is present. Windows
+    reports a refusal only after several attempts, so there it gives no time."""
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
     for port in ports:
         rate.wait()
@@ -445,7 +447,7 @@ def tcp_discover(address, ports, timeout, rate):
             sock.connect((address, port))
             return 1000 * (time.perf_counter() - began), "tcp"
         except ConnectionRefusedError:
-            return 1000 * (time.perf_counter() - began), "tcp"
+            return None if os.name == "nt" else 1000 * (time.perf_counter() - began), "tcp"
         except (socket.timeout, TimeoutError):
             continue  # silent-ok: no answer on this port only means try the next one
         except OSError:
@@ -457,33 +459,30 @@ def tcp_discover(address, ports, timeout, rate):
 
 def discover(addresses, timeout, workers, rate, neigh=None):
     """Probe every address. Returns (live hosts, note). Each live host is a dict
-    address, mac, name, method, rtt_ms."""
-    if neigh is None:
-        neigh, note = neighbour_table()
-    else:
-        note = ""
+    address, mac, name, method, rtt_ms. The neighbour table is read after the
+    probes: they fill it, also for a host that answers none of them."""
 
     def work(address):
         rate.wait()
         rtt, method = ping_once(address, timeout)
         if method is None:
             rtt, method = tcp_discover(address, DISCOVERY_PORTS, timeout, rate)
-        mac = neigh.get(address, "")
-        if method is None and mac:
-            method = "neighbour"
-        if method is None:
-            return None
-        return {"address": address, "mac": mac, "method": method,
-                "rtt_ms": None if rtt is None else round(rtt, 3), "name": ""}
+        return address, rtt, method
 
     live = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        for host in pool.map(work, addresses):
-            if host is not None:
-                live.append(host)
+        probed = list(pool.map(work, addresses))
+    note = ""
+    if neigh is None:
+        neigh, note = neighbour_table()
+    for address, rtt, method in probed:
+        mac = neigh.get(address, "")
+        if method or mac:
+            live.append({"address": address, "mac": mac, "method": method or "neighbour",
+                         "rtt_ms": None if rtt is None else round(rtt, 3), "name": ""})
 
     def add_name(host):
-        host["name"] = reverse_name(host["address"], timeout)
+        host["name"] = reverse_name(host["address"])
         return host
 
     if live:
@@ -499,7 +498,11 @@ def connect_tcp(address, port, timeout):
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
     sock.settimeout(timeout)
-    sock.connect((address, port))
+    try:
+        sock.connect((address, port))
+    except OSError:
+        sock.close()
+        raise
     return sock
 
 
@@ -510,7 +513,7 @@ def grab_banner(sock, port, http_ports):
     deadline = time.perf_counter() + window
     if port in http_ports:
         peer = sock.getpeername()[0]
-        request = "HEAD / HTTP/1.0\r\nHost: %s\r\n\r\n" % peer
+        request = "HEAD / HTTP/1.0\r\nHost: %s\r\n\r\n" % ("[%s]" % peer if ":" in peer else peer)
         sock.sendall(request.encode("ascii", "replace"))
     data = b""
     while len(data) < 256:
@@ -541,7 +544,8 @@ def scan_tcp_port(address, port, timeout, banner=False, http_ports=HTTP_PORTS, c
     except ConnectionRefusedError:
         result["state"] = "closed"
         result["reason"] = "refused"
-        result["rtt_ms"] = round(1000 * (time.perf_counter() - began), 3)
+        if os.name != "nt":     # Windows reports it only after several attempts
+            result["rtt_ms"] = round(1000 * (time.perf_counter() - began), 3)
         return result
     except (socket.timeout, TimeoutError):
         result["state"] = "filtered"
@@ -674,20 +678,21 @@ def map_nodes(result):
 
 def render_dot(result):
     def q(text):
-        return '"%s"' % clean(text).replace("\\", "\\\\").replace('"', '\\"')
+        # a line break is meant as one; everything else is taken as it is
+        return '"%s"' % "\\n".join(clean(part).replace("\\", "\\\\").replace('"', '\\"') for part in text.split("\n"))
 
     machine = result["this_machine"] or "this machine"
     gateway = result["gateway"]
     out = ["digraph netscan {", "  rankdir=LR;", "  node [shape=box];"]
-    out.append("  %s [label=%s, style=filled, fillcolor=\"#e3f2fd\"];" % (q("_self"), q("this machine\\n" + machine)))
+    out.append("  %s [label=%s, style=filled, fillcolor=\"#e3f2fd\"];" % (q("_self"), q("this machine\n" + machine)))
     if gateway:
-        out.append("  %s [label=%s, style=filled, fillcolor=\"#fff3e0\"];" % (q("_gw"), q("gateway\\n" + gateway)))
+        out.append("  %s [label=%s, style=filled, fillcolor=\"#fff3e0\"];" % (q("_gw"), q("gateway\n" + gateway)))
     for node in map_nodes(result):
         label = node["address"]
         if node["name"]:
-            label += "\\n" + node["name"]
+            label += "\n" + node["name"]
         if node["open"]:
-            label += "\\nopen: " + ",".join(str(p) for p in node["open"][:12])
+            label += "\nopen: " + ",".join(str(p) for p in node["open"][:12])
         out.append("  %s [label=%s];" % (q(node["address"]), q(label)))
     parent = "_gw" if gateway else "_self"
     if gateway:
@@ -974,7 +979,9 @@ def selftest():
         check("a non-private range is refused", exc.code == 2 and "needs --i-am-authorized" in str(exc), str(exc))
     addrs, notes = resolve_targets(["192.0.2.0/24"], True)
     check("a non-private range is allowed with the flag", len(addrs) == 254 and notes, repr(len(addrs)))
-    for bad in ("", "   ", "999.1.1.1", "192.0.2.0/33", "1-2-3", "example.com"):
+    addrs, _ = resolve_targets(["fe80::9-c"], False)
+    check("short range of IPv6 is hexadecimal", addrs == ["fe80::9", "fe80::a", "fe80::b", "fe80::c"], repr(addrs))
+    for bad in ("10.0.0.1-300", "", "   ", "999.1.1.1", "192.0.2.0/33", "1-2-3", "example.com"):
         try:
             resolve_targets([bad], True)
             check("bad target rejected %r" % bad, False)
@@ -985,7 +992,7 @@ def selftest():
     check("ports list", parse_ports("22,80,443") == [22, 80, 443])
     check("ports range", parse_ports("20-22,80") == [20, 21, 22, 80])
     check("ports top", len(parse_ports("top")) == len(TOP_PORTS) and 80 in parse_ports("top"))
-    for bad in ("", "0", "70000", "abc", "22-20", "22,,80", "5-"):
+    for bad in ("", "0", "70000", "abc", "22-20", "22,,80", "5-", chr(0xB2)):
         try:
             parse_ports(bad)
             check("bad ports rejected %r" % bad, False)
@@ -1013,6 +1020,20 @@ def selftest():
     lin = "192.0.2.1 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE\n198.51.100.2 dev eth0  FAILED\n"
     check("linux neighbour parse", parse_neighbours(lin, False) == {"192.0.2.1": "aa:bb:cc:dd:ee:ff"},
           repr(parse_neighbours(lin, False)))
+
+    group = "  192.0.2.255   ff-ff-ff-ff-ff-ff   static\n  224.0.0.22   01-00-5e-00-00-16   static\n"
+    check("group addresses are no hosts", parse_neighbours(win + group, True) == {"192.0.2.1": "aa:bb:cc:dd:ee:ff"})
+    order, keep = [], (ping_once, tcp_discover, neighbour_table)
+    try:
+        globals().update(ping_once=lambda a, t: (order.append(a), (1.5, "ping") if a.endswith(".1") else (None, None))[1],
+                         tcp_discover=lambda *a: (None, None),
+                         neighbour_table=lambda: (order.append("table"), ({"127.0.9.1": "aa:aa:aa:aa:aa:aa", "127.0.9.2": "aa:aa:aa:aa:aa:ab"}, ""))[1])
+        found, _n = discover(["127.0.9.1", "127.0.9.2", "127.0.9.3"], 1.0, 1, RateLimiter(0))
+    finally:
+        globals().update(ping_once=keep[0], tcp_discover=keep[1], neighbour_table=keep[2])
+    check("the neighbour table is read after the probes", order[-1] == "table" and [(h["address"], h["method"], h["mac"][-2:]) for h in found]
+          == [("127.0.9.1", "ping", "aa"), ("127.0.9.2", "neighbour", "ab")], repr((order, found)))
+    check("the time of a ping in another language", RE_PING_MS.search("Antwort von 192.0.2.1: Bytes=32 Zeit=7ms TTL=57").group(1) == "7")
 
     # udp request builders
     req53, ident = build_udp_request(53)
@@ -1216,7 +1237,8 @@ def selftest():
                        "udp": {}}
             svg = render_svg(hostile)
             check("names are escaped in the svg", "<script" not in svg and "&lt;script&gt;" in svg, svg[-400:])
-            check("dot quotes a label", '\\"' not in render_dot(hostile) or True)
+            hostile["hosts"][0]["name"] = 'a"b\\c'
+            check("dot quotes a label and keeps its line breaks", '"192.0.2.5\\na\\"b\\\\c\\nopen: 80"' in render_dot(hostile), render_dot(hostile))
 
             # usage and input errors
             code, out, err = run_cli()

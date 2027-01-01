@@ -2,21 +2,34 @@
 
 [![selftest](https://github.com/yehiasamehsaleh/pure-python-network-toolkit/actions/workflows/selftest.yml/badge.svg)](https://github.com/yehiasamehsaleh/pure-python-network-toolkit/actions/workflows/selftest.yml)
 
-A network engineer's toolkit in single-file Python programs that need nothing
-but the standard library: capture and diagnose traffic, rebuild an OSPF or
-IS-IS topology and ask "what if this link fails", plan addresses and generate
-router configurations, audit those configurations, run a routing lab, collect
-flows and BGP, scan, monitor and draw.
+**What breaks if this link fails? Why does this OSPF neighbour stay down? Who
+is filling the line?** Fourteen command-line tools for network engineers that
+answer such questions. Each is a single Python file that needs nothing but the
+standard library, so it also runs on a jump host where you may install nothing.
 
-Every tool is one file. Copy the file you need, or clone the repository.
-Every tool checks itself: run it with `--selftest`.
+![netaudit.py finds an MTU mismatch between two routers, and nettopo.py shows the path before and after a link failure](docs/what-if.png)
+
+Try exactly this, no router needed:
 
 ```
 git clone https://github.com/yehiasamehsaleh/pure-python-network-toolkit
 cd pure-python-network-toolkit
-python sniffer.py --selftest
-python tests/run_all.py
+python netaudit.py examples/configs
+python nettopo.py examples/topo.json --path pe1 pe2 --fail-link core1,core3
 ```
+
+| You want to | Start with |
+|---|---|
+| find mistakes across router configurations | `python netaudit.py FOLDER` |
+| test a link or router failure without touching the network | `python nettopo.py lsdb.txt --fail-link A,B` |
+| find out why a capture looks wrong | `python sniffer.py -r trace.pcapng --diagnose` |
+| plan addresses and get FRR or Cisco IOS configurations | `python netplan.py plan.json --configs out` |
+| see who is using the bandwidth | `python netflow.py --listen 0.0.0.0:2055` |
+
+`lsdb.txt` is the output of `show ip ospf database router`, saved as text.
+
+Copy only the file you need, or keep the whole folder. Every tool checks
+itself with `--selftest`; `python tests/run_all.py` checks them all.
 
 As an agent skill: `npx skills add yehiasamehsaleh/pure-python-network-toolkit`
 
